@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"/>
+<meta name="theme-color" content="#0b0d10"/>
+<title>KYROS — Liquid Glass</title>
+<link rel="stylesheet" href="/css/liquid-glass.css"/>
+</head>
+<body>
+<div class="atmosphere" aria-hidden="true"><div class="halo" id="halo"></div></div>
+
+<div class="app">
+  <!-- TOP BAR -->
+  <header class="topbar">
+    <div class="avatar" aria-hidden="true">K</div>
+    <button class="wordmark" id="wordmarkBtn" aria-label="KYROS — tap to change theme" title="Tap to change theme">KYR<span>O</span>S</button>
+    <span class="chip" id="termuxBadge" style="padding:5px 10px;font-size:11px"><span class="dot amber" id="termuxDot"></span><span id="termuxStateTxt">Connecting…</span></span>
+    <div style="flex:1"></div>
+    <div class="clock"><span id="clockTime">--:--</span><small id="clockDate">—</small></div>
+    <button class="icon-btn" id="settingsBtn" aria-label="Settings">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.24.6.86 1 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg>
+    </button>
+  </header>
+
+  <div class="screens">
+  <!-- ============ HOME ============ -->
+  <main class="screen active" id="screen-home" data-screen>
+    <section class="orb-stage">
+      <div class="orb-wrap" id="orbWrap" data-state="idle" role="button" tabindex="0" aria-label="KYROS orb. Tap to inspect state.">
+        <div class="orb-ring" aria-hidden="true"></div>
+        <canvas id="orbCanvas" aria-hidden="true"></canvas>
+        <div class="orb-core">
+          <svg class="orb-glyph" viewBox="0 0 48 48" fill="none" aria-hidden="true"><circle cx="24" cy="24" r="17" stroke="currentColor" stroke-width="1.6" opacity=".7"/><circle cx="24" cy="24" r="4" fill="currentColor"/></svg>
+          <div class="eq" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="think-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+        </div>
+      </div>
+      <div class="theme-dots" role="group" aria-label="Orb theme">
+        <button data-theme="0" style="background:radial-gradient(circle at 35% 35%,#ffffff,#9aa5b5 70%)" aria-pressed="true" aria-label="Pearl gray theme"></button>
+        <button data-theme="1" style="background:radial-gradient(circle at 35% 35%,#bcd8ff,#2f7bff 70%)" aria-pressed="false" aria-label="Neon blue theme"></button>
+        <button data-theme="2" style="background:radial-gradient(circle at 35% 35%,#c8ffd9,#22c55e 70%)" aria-pressed="false" aria-label="Neon green theme"></button>
+        <button data-theme="3" style="background:radial-gradient(circle at 35% 35%,#c9fbff,#06b6d4 70%)" aria-pressed="false" aria-label="Neon cyan theme"></button>
+        <span class="theme-hint" id="themeHint">Pearl Gray · tap KYROS to change</span>
+      </div>
+      <div class="welcome">
+        <h1 id="welcomeTitle">Good evening.</h1>
+        <p>I'm KYROS — your Termux-native assistant. Ask, research, study, or inspect your phone cleanly.</p>
+      </div>
+      <div class="state-label" id="stateLabel">Idle · Ready</div>
+    </section>
+
+    <div class="section-title">Quick actions</div>
+    <div class="suggest">
+      <button class="glass" data-prompt="study progress"><span class="ic">◎</span><b>Study status</b><span>Tasks &amp; due revisions</span></button>
+      <button class="glass" data-prompt="device info"><span class="ic">☰</span><b>Device telemetry</b><span>Live RAM, storage &amp; battery</span></button>
+      <button class="glass" data-prompt="/research Latest CBSE Class 10 2026-27 sample paper pattern"><span class="ic">✦</span><b>Gemini research</b><span>Grounded web search &amp; links</span></button>
+      <button class="glass" data-prompt="git status"><span class="ic">◷</span><b>Workspace status</b><span>Safe Termux repo check</span></button>
+    </div>
+
+    <div class="section-title">At a glance</div>
+    <div class="card glass expand" id="briefCard">
+      <button class="row" style="width:100%;text-align:left" data-expand aria-expanded="false">
+        <div class="grow"><h3>Today's brief</h3><p id="briefSummary">Loading local study &amp; device summary…</p></div>
+        <svg class="chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+      <div class="expand-body" style="padding:12px 0 0" id="briefBody">Connect Termux pairing code to view live study progress and hardware stats.</div>
+    </div>
+
+    <form class="composer glass" id="homeComposer">
+      <button type="button" class="icon-btn" id="homeResearchBtn" aria-label="Toggle research prompt" title="Gemini Research">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      </button>
+      <input id="homeInput" type="text" placeholder="Ask KYROS anything…" autocomplete="off" aria-label="Ask KYROS"/>
+      <button type="button" class="mic-btn" id="homeMic" aria-label="Voice input" aria-pressed="false">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 19v3"/></svg>
+      </button>
+      <button type="submit" class="send-btn" id="homeSend" aria-label="Send" disabled>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+      </button>
+    </form>
+  </main>
+
+  <!-- ============ CHAT ============ -->
+  <main class="screen chat-screen" id="screen-chat" data-screen>
+    <div class="screen-head row">
+      <button class="icon-btn" id="openHistoryBtn" aria-label="Chat History and Projects" title="Chat History & Projects">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 6h16M4 12h10M4 18h14"/></svg>
+      </button>
+      <div class="grow">
+        <h2>Chat</h2>
+        <p id="chatSub">MAYA · General Chat · gemini-2.5-flash</p>
+      </div>
+      <button class="btn-soft" id="researchToggleBtn" aria-pressed="false" title="Toggle Gemini Web Research">Research</button>
+      <button class="icon-btn" id="newChatBtn" aria-label="New conversation" title="New conversation">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+    </div>
+
+    <div class="pinned-strip" id="pinnedStrip" hidden aria-label="Pinned chats and projects"></div>
+
+    <div class="chat-log" id="chatLog" aria-live="polite"></div>
+
+    <div class="chat-bar">
+      <form class="composer glass" id="chatComposer" style="margin-top:0">
+        <button type="button" class="icon-btn" id="pinCurrentChatBtn" aria-label="Pin current conversation" title="Pin conversation">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5M9 3h6l-1 6 3 3v2H7v-2l3-3z"/></svg>
+        </button>
+        <input id="chatInput" type="text" placeholder="Message KYROS or run a Termux command…" autocomplete="off" aria-label="Message KYROS"/>
+        <button type="button" class="mic-btn" id="chatMic" aria-label="Voice input" aria-pressed="false">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 19v3"/></svg>
+        </button>
+        <button type="submit" class="send-btn" id="chatSend" aria-label="Send">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+        </button>
+      </form>
+    </div>
+  </main>
+
+  <!-- ============ STUDY ============ -->
+  <main class="screen" id="screen-study" data-screen>
+    <div class="screen-head row">
+      <div class="grow"><h2>Study</h2><p id="studySub">SQLite-backed Study Command Center</p></div>
+      <span class="chip" id="studyProgressChip">0% done</span>
+    </div>
+
+    <div class="class-pills" id="classPills" role="group" aria-label="Select class">
+      <button data-class="6" aria-pressed="false">Class 6</button>
+      <button data-class="7" aria-pressed="false">Class 7</button>
+      <button data-class="8" aria-pressed="false">Class 8</button>
+      <button data-class="9" aria-pressed="false">Class 9</button>
+      <button data-class="10" aria-pressed="true">Class 10</button>
+      <button data-class="11" aria-pressed="false">Class 11</button>
+      <button data-class="12" aria-pressed="false">Class 12</button>
+    </div>
+
+    <div class="pills" id="studySubTabs" role="tablist">
+      <button data-study-tab="syllabus" aria-pressed="true">Syllabus</button>
+      <button data-study-tab="planner" aria-pressed="false">Planner</button>
+      <button data-study-tab="practice" aria-pressed="false">Tests &amp; Qs</button>
+      <button data-study-tab="import" aria-pressed="false">Reminders &amp; DB</button>
+    </div>
+
+    <!-- Study Subpanel: Syllabus & Revisions -->
+    <div id="studyPanel-syllabus">
+      <div class="stat-grid" id="studyStatGrid">
+        <div class="stat glass"><b id="stChapRatio">0 / 0</b><span>CHAPTERS COMPLETED</span><div class="progress"><i id="stChapBar" style="width:0%"></i></div></div>
+        <div class="stat glass"><b id="stDueRev">0</b><span>DUE REVISIONS</span><p class="small muted" style="margin:6px 0 0" id="stOpenTasksHint">0 open tasks</p></div>
+      </div>
+      <div class="section-title">Subjects &amp; chapters</div>
+      <div id="subjList" aria-live="polite"></div>
+    </div>
+
+    <!-- Study Subpanel: Daily Planner & Tasks -->
+    <div id="studyPanel-planner" hidden>
+      <div class="card glass">
+        <h3>Add study task</h3>
+        <div class="field"><label for="taskTitle">Task</label><input class="text-input" id="taskTitle" type="text" placeholder="e.g. Solve 15 Trigonometry problems"/></div>
+        <div class="row" style="gap:10px">
+          <div class="field grow"><label for="taskDue">Due date</label><input class="text-input" id="taskDue" type="date"/></div>
+          <div class="field" style="width:120px"><label for="taskPriority">Priority</label>
+            <select class="text-input" id="taskPriority"><option value="medium">Medium</option><option value="high">High</option><option value="low">Low</option></select>
+          </div>
+        </div>
+        <button class="btn-primary" id="addTaskBtn">Add task</button>
+      </div>
+      <div class="section-title">Planned tasks</div>
+      <div class="list-card glass" id="taskList"></div>
+    </div>
+
+    <!-- Study Subpanel: Tests & Question Practice -->
+    <div id="studyPanel-practice" hidden>
+      <div class="card glass">
+        <h3>Log test score</h3>
+        <div class="field"><label for="testTitle">Test title</label><input class="text-input" id="testTitle" type="text" placeholder="e.g. Science Unit Test"/></div>
+        <div class="row" style="gap:10px">
+          <div class="field grow"><label for="testScore">Score</label><input class="text-input" id="testScore" type="number" step="0.5" placeholder="36"/></div>
+          <div class="field grow"><label for="testMax">Max</label><input class="text-input" id="testMax" type="number" step="0.5" value="40"/></div>
+        </div>
+        <button class="btn-primary" id="addTestBtn">Save test</button>
+      </div>
+      <div class="section-title">Recent tests</div>
+      <div class="list-card glass" id="testList"></div>
+
+      <div class="card glass" style="margin-top:16px">
+        <h3>Add practice question</h3>
+        <div class="field"><label for="qPrompt">Question</label><input class="text-input" id="qPrompt" type="text" placeholder="State Ohm's Law and draw V-I graph."/></div>
+        <div class="field"><label for="qAnswer">Key answer / points</label><input class="text-input" id="qAnswer" type="text" placeholder="V = IR at constant temperature; linear graph."/></div>
+        <button class="btn-primary" id="addQBtn">Save question</button>
+      </div>
+      <div class="section-title">Question practice</div>
+      <div class="list-card glass" id="questionList"></div>
+    </div>
+
+    <!-- Study Subpanel: Reminders & Safe study.db Import -->
+    <div id="studyPanel-import" hidden>
+      <div class="card glass">
+        <h3>New study reminder</h3>
+        <p>Saved in SQLite. Fires Termux notification when Termux:API is ready.</p>
+        <div class="field"><label for="remTitle">What</label><input class="text-input" id="remTitle" type="text" placeholder="e.g. Revise Light numericals"/></div>
+        <div class="field"><label for="remWhen">When</label><input class="text-input" id="remWhen" type="datetime-local"/></div>
+        <button class="btn-primary" id="remAdd">Add reminder</button>
+        <div id="remList" style="margin-top:14px"></div>
+      </div>
+
+      <div class="card glass" style="margin-top:14px">
+        <h3>Import existing study.db (Read-Only)</h3>
+        <p>Inspects and imports records from a SQLite file in strict read-only mode without altering the original.</p>
+        <div class="field"><label for="importDbPath">SQLite file path</label><input class="text-input" id="importDbPath" type="text" placeholder="/sdcard/KYROS/study.db"/></div>
+        <div class="row" style="margin-top:12px">
+          <button class="btn-soft grow" id="inspectDbBtn">Inspect schema</button>
+          <button class="btn-soft grow" id="importDbBtn">Import safely</button>
+        </div>
+        <div class="tool-output" id="importDbResult" hidden></div>
+      </div>
+    </div>
+  </main>
+
+  <!-- ============ MORE ============ -->
+  <main class="screen" id="screen-more" data-screen>
+    <div class="screen-head"><h2>More</h2><p>Device telemetry, agents, tools, Termux bridge, and settings.</p></div>
+
+    <div class="section-title">
+      <span>Device</span>
+      <button class="btn-soft" id="refreshDeviceBtn" style="padding:5px 11px;font-size:11px">↻ Refresh</button>
+    </div>
+    <div class="stat-grid" style="margin-top:0">
+      <div class="stat glass">
+        <b id="devRamMain">—</b>
+        <span>RAM (AVAIL / TOTAL)</span>
+        <div class="progress"><i id="devRamBar" style="width:0%"></i></div>
+        <p class="small muted" style="margin:6px 0 0" id="devRamSub">Waiting for Termux…</p>
+      </div>
+      <div class="stat glass">
+        <b id="devStoreMain">—</b>
+        <span>INTERNAL STORAGE</span>
+        <div class="progress"><i id="devStoreBar" style="width:0%"></i></div>
+        <p class="small muted" style="margin:6px 0 0" id="devStoreSub">Waiting for Termux…</p>
+      </div>
+      <div class="stat glass">
+        <b id="devModelMain" style="font-size:15.5px;line-height:1.25">—</b>
+        <span>DEVICE &amp; ANDROID</span>
+        <p class="small muted" style="margin:8px 0 0" id="devAndroidSub">—</p>
+      </div>
+      <div class="stat glass">
+        <b id="devBatteryMain">—</b>
+        <span>BATTERY</span>
+        <div class="progress"><i id="devBatteryBar" style="width:0%"></i></div>
+        <p class="small muted" style="margin:6px 0 0" id="devBatterySub">—</p>
+      </div>
+    </div>
+
+    <div class="section-title">Models &amp; AI provider</div>
+    <div class="field select" id="modelSelect" style="margin-top:0">
+      <button class="select-btn" id="modelBtn" aria-haspopup="listbox" aria-expanded="false">
+        <span class="grow" id="modelValue">Gemini 2.5 Flash</span>
+        <span class="badge-mini" id="modelStatusBadge">Checking…</span>
+        <svg class="chev" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+      <div class="select-menu" id="modelMenu" role="listbox" hidden></div>
+    </div>
+
+    <div class="section-title">Agents</div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px" id="agentGrid"></div>
+
+    <div class="section-title">Tools</div>
+    <div class="list-card glass" id="toolsList" style="margin-top:0"></div>
+    <div class="tool-output" id="toolRunOutput" hidden></div>
+
+    <div class="section-title">Settings &amp; Permissions</div>
+    <div class="list-card glass" style="margin-bottom:6px">
+      <button class="list-row" id="openApiSettingsBtn"><span class="ic">⌘</span><span class="grow"><b>AI &amp; API Keys</b><span id="apiKeySummary">Stored securely on backend</span></span><svg class="chev" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m9 18 6-6-6-6"/></svg></button>
+      <button class="list-row" id="openTermuxStatusBtn"><span class="ic">◈</span><span class="grow"><b>Termux &amp; Permissions</b><span id="termuxPermSummary">Inspect bridge, workspace roots &amp; audit</span></span><svg class="chev" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m9 18 6-6-6-6"/></svg></button>
+      <div class="list-row"><span class="ic">♪</span><span class="grow"><b>Voice responses</b><span>Speak replies via TTS</span></span><button class="switch" id="voiceSwitch" role="switch" aria-checked="false" aria-label="Voice responses"></button></div>
+      <div class="list-row"><span class="ic">◷</span><span class="grow"><b>Always-on awareness</b><span id="wakeStatusText">Hey KYROS wake word · Off by default</span></span><button class="switch" id="wakeSwitch" role="switch" aria-checked="false" aria-label="Always-on awareness"></button></div>
+      <div class="list-row"><span class="ic">◐</span><span class="grow"><b>Reduced blur mode</b><span>Improves scroll FPS on budget GPUs</span></span><button class="switch" id="blurSwitch" role="switch" aria-checked="false" aria-label="Reduced blur mode"></button></div>
+      <button class="list-row" id="exportBackupBtn"><span class="ic">▦</span><span class="grow"><b>Export backup JSON</b><span>Exports study &amp; chats (keys excluded)</span></span><svg class="chev" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m9 18 6-6-6-6"/></svg></button>
+    </div>
+  </main>
+  </div>
+</div>
+
+<!-- BOTTOM NAV -->
+<nav class="tabbar-wrap" aria-label="Primary">
+  <div class="tabbar" role="tablist" aria-label="KYROS sections">
+    <div class="tab-pill" id="tabPill" aria-hidden="true"></div>
+    <button class="tab" role="tab" data-tab="home" aria-selected="true">
+      <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg>HOME</button>
+    <button class="tab" role="tab" data-tab="chat" aria-selected="false">
+      <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8z"/></svg>CHAT</button>
+    <button class="tab" role="tab" data-tab="study" aria-selected="false">
+      <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg>STUDY</button>
+    <button class="tab" role="tab" data-tab="more" aria-selected="false">
+      <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/></svg>MORE</button>
+  </div>
+</nav>
+
+<!-- SHEETS & MODALS -->
+<div class="sheet-backdrop" id="unlockSheet">
+  <div class="sheet-card">
+    <div class="sheet-head"><h3>Unlock KYROS Termux Session</h3></div>
+    <p class="small muted">Enter the 8-character pairing code printed in your Termux terminal to authenticate this browser cleanly over 127.0.0.1.</p>
+    <div class="field"><label for="pairCodeInput">Pairing code</label><input class="text-input" id="pairCodeInput" type="text" placeholder="XXXX-XXXX" autocomplete="off"/></div>
+    <p class="small" id="pairError" style="color:var(--bad);margin:8px 0 0" hidden></p>
+    <button class="btn-primary" id="pairSubmitBtn">Unlock session</button>
+  </div>
+</div>
+
+<div class="sheet-backdrop" id="approvalSheet">
+  <div class="sheet-card">
+    <div class="sheet-head"><h3 id="apprTitle">Confirm Action</h3><span class="badge-mini warn">Approval Required</span></div>
+    <p class="small muted" id="apprSummary"></p>
+    <div class="term-out" id="apprConsequence"></div>
+    <div class="row" style="margin-top:14px">
+      <button class="btn-soft grow" id="apprDenyBtn">Cancel</button>
+      <button class="btn-primary grow" id="apprAllowBtn" style="margin-top:0">Approve &amp; Run</button>
+    </div>
+  </div>
+</div>
+
+<div class="sheet-backdrop" id="historySheet">
+  <div class="sheet-card">
+    <div class="sheet-head">
+      <h3>Chats &amp; Projects</h3>
+      <button class="icon-btn" id="closeHistoryBtn" aria-label="Close">✕</button>
+    </div>
+    <div class="field" style="margin-top:0"><input class="text-input" id="chatSearchInput" type="search" placeholder="Search conversations…"/></div>
+    <div class="pills" id="historyFilterTabs">
+      <button data-hist-tab="all" aria-pressed="true">All</button>
+      <button data-hist-tab="general" aria-pressed="false">Normal Chats</button>
+      <button data-hist-tab="projects" aria-pressed="false">Projects</button>
+      <button data-hist-tab="pinned" aria-pressed="false">Pinned</button>
+    </div>
+    <div id="projectCreateBox" style="margin-top:12px" hidden>
+      <div class="row" style="gap:8px">
+        <input class="text-input grow" id="newProjectName" type="text" placeholder="New project name…"/>
+        <button class="btn-soft" id="createProjectBtn">Create</button>
+      </div>
+    </div>
+    <div class="list-card glass" id="historyList" style="margin-top:12px"></div>
+  </div>
+</div>
+
+<div class="sheet-backdrop" id="inspectorSheet">
+  <div class="sheet-card">
+    <div class="sheet-head"><h3 id="inspTitle">Details</h3><button class="icon-btn" id="closeInspBtn" aria-label="Close">✕</button></div>
+    <div id="inspBody"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status"></div>
+<script type="module" src="/js/main.js"></script>
+</body>
+</html>

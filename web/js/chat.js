@@ -1,0 +1,572 @@
+/** Chat UI: SSE streaming, Gemini Research sources, History, Projects, and Pinning. */
+
+import { apiJson, streamPost } from "./api.js";
+import { handleServerApproval } from "./approval.js";
+import { goTab, toast } from "./nav.js";
+import { setOrbState } from "./orb.js";
+
+let currentConvId = null;
+let currentProjectId = null;
+let activeController = null;
+let researchMode = false;
+let currentSettings = {};
+let historyFilter = "all";
+let searchTimer = 0;
+
+const chatLog = document.getElementById("chatLog");
+const chatInput = document.getElementById("chatInput");
+const homeInput = document.getElementById("homeInput");
+const homeSend = document.getElementById("homeSend");
+const chatSub = document.getElementById("chatSub");
+const pinnedStrip = document.getElementById("pinnedStrip");
+const historySheet = document.getElementById("historySheet");
+const historyList = document.getElementById("historyList");
+const projectCreateBox = document.getElementById("projectCreateBox");
+const researchBtn = document.getElementById("researchToggleBtn");
+const pinCurrentBtn = document.getElementById("pinCurrentChatBtn");
+
+export function syncChatSettings(settings) {
+  currentSettings = settings || {};
+  researchMode = Boolean(currentSettings.research_mode);
+  researchBtn.setAttribute("aria-pressed", String(researchMode));
+  updateChatSubtitle();
+}
+
+function updateChatSubtitle(conv = null) {
+  const agent = (conv?.agent_id || currentSettings.active_agent || "maya").toUpperCase();
+  const model = conv?.model_id || currentSettings.active_model || "gemini-2.5-flash";
+  const scope = conv?.project_name ? `Project: ${conv.project_name}` : "General Chat";
+  const resTag = researchMode ? " · Research ON" : "";
+  chatSub.textContent = `${agent} · ${scope} · ${model}${resTag}`;
+}
+
+function scrollChat() {
+  requestAnimationFrame(() => {
+    chatLog.scrollTop = chatLog.scrollHeight;
+  });
+}
+
+function speakIfEnabled(text) {
+  if (!currentSettings.voice_response || !text) return;
+  if ("speechSynthesis" in window) {
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text.slice(0, 600));
+    u.lang = "en-IN";
+    window.speechSynthesis.speak(u);
+  }
+}
+
+function createBubble(role, text = "", meta = {}) {
+  const el = document.createElement("div");
+  el.className = `msg ${role === "user" ? "user" : "ai"}`;
+
+  const body = document.createElement("div");
+  body.textContent = text;
+  el.appendChild(body);
+
+  if (role !== "user") {
+    appendMetaBlocks(el, meta);
+  }
+
+  chatLog.appendChild(el);
+  scrollChat();
+  return { el, body };
+}
+
+function appendMetaBlocks(el, meta = {}) {
+  // Remove previous copy/meta blocks on re-render
+  el.querySelectorAll(".sources-box,.term-out,.copy").forEach((n) => n.remove());
+
+  if (meta.tool_result?.output?.stdout !== undefined) {
+    const out = meta.tool_result.output;
+    const pre = document.createElement("div");
+    pre.className = "term-out";
+    pre.textContent = `exit ${out.exit_code} (${out.duration_ms || 0}ms)\n${out.stdout || ""}${out.stderr ? "\n[stderr]\n" + out.stderr : ""}`;
+    el.appendChild(pre);
+  }
+
+  const sources = Array.isArray(meta.sources) ? meta.sources : [];
+  if (sources.length > 0) {
+    const box = document.createElement("div");
+    box.className = "sources-box";
+    const lbl = document.createElement("span");
+    lbl.className = "sources-label";
+    lbl.textContent = `Verified Sources (${sources.length})`;
+    box.appendChild(lbl);
+    sources.forEach((s) => {
+      const a = document.createElement("a");
+      a.className = "source-link";
+      a.href = s.url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = `↗ ${s.title || s.url}`;
+      box.appendChild(a);
+    });
+    el.appendChild(box);
+  } else if (meta.research_status === "no_grounding_sources") {
+    const box = document.createElement("div");
+    box.className = "sources-box";
+    const lbl = document.createElement("span");
+    lbl.className = "sources-label warn";
+    lbl.textContent = "Note: No verified search links returned — treat answer as AI explanation.";
+    box.appendChild(lbl);
+    el.appendChild(box);
+  }
+
+  const copy = document.createElement("button");
+  copy.className = "copy";
+  copy.type = "button";
+  copy.textContent = "⧉ Copy";
+  copy.addEventListener("click", () => {
+    const txt = el.firstChild?.textContent || "";
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(txt).then(() => toast("Copied")).catch(() => toast("Clipboard unavailable"));
+    }
+  });
+  el.appendChild(copy);
+}
+
+export async function loadPinnedBar() {
+  try {
+    const [convRes, projRes] = await Promise.all([
+      apiJson("/api/conversations?pinned=1"),
+      apiJson("/api/projects"),
+    ]);
+    const pinnedProjects = (projRes.projects || []).filter((p) => p.pinned);
+    const pinnedConvs = convRes.conversations || [];
+    pinnedStrip.innerHTML = "";
+
+    if (!pinnedProjects.length && !pinnedConvs.length) {
+      pinnedStrip.hidden = true;
+      return;
+    }
+    pinnedStrip.hidden = false;
+
+    pinnedProjects.forEach((p) => {
+      const btn = document.createElement("button");
+      btn.className = `pin-pill ${currentProjectId === p.id ? "active" : ""}`;
+      btn.textContent = `◈ ${p.name}`;
+      btn.addEventListener("click", () => openProjectView(p));
+      pinnedStrip.appendChild(btn);
+    });
+
+    pinnedConvs.forEach((c) => {
+      const btn = document.createElement("button");
+      btn.className = `pin-pill ${currentConvId === c.id ? "active" : ""}`;
+      btn.textContent = `★ ${c.title}`;
+      btn.addEventListener("click", () => openConversation(c.id));
+      pinnedStrip.appendChild(btn);
+    });
+  } catch {
+    pinnedStrip.hidden = true;
+  }
+}
+
+export async function openConversation(convId) {
+  const res = await apiJson(`/api/conversations/${encodeURIComponent(convId)}`);
+  const conv = res.conversation;
+  currentConvId = conv.id;
+  currentProjectId = conv.project_id || null;
+  pinCurrentBtn.style.color = conv.pinned ? "var(--accent)" : "";
+  updateChatSubtitle(conv);
+
+  chatLog.innerHTML = "";
+  if (!conv.messages.length) {
+    createBubble("ai", "Conversation ready. Ask a question, toggle Research for web-grounded links, or run an approved Termux query.");
+  } else {
+    conv.messages.forEach((m) => createBubble(m.role, m.content, m.meta || {}));
+  }
+  historySheet.classList.remove("open");
+  loadPinnedBar();
+}
+
+async function openProjectView(proj) {
+  currentProjectId = proj.id;
+  const res = await apiJson(`/api/conversations?project_id=${encodeURIComponent(proj.id)}`);
+  const list = res.conversations || [];
+  if (list.length > 0) {
+    await openConversation(list[0].id);
+  } else {
+    const created = await apiJson("/api/conversations", {
+      method: "POST",
+      body: { title: `${proj.name} · Chat`, project_id: proj.id },
+    });
+    await openConversation(created.conversation.id);
+  }
+  toast(`Project: ${proj.name}`);
+}
+
+export async function startNewConversation(projectId = currentProjectId) {
+  if (activeController) activeController.abort();
+  const res = await apiJson("/api/conversations", {
+    method: "POST",
+    body: {
+      title: "New conversation",
+      project_id: projectId || null,
+      agent_id: currentSettings.active_agent || "maya",
+      model_id: currentSettings.active_model || "gemini-2.5-flash",
+    },
+  });
+  await openConversation(res.conversation.id);
+}
+
+export async function sendMessage(rawText) {
+  const text = (rawText ?? chatInput.value).trim();
+  if (!text) return;
+  if (activeController) activeController.abort();
+  activeController = new AbortController();
+
+  if (!currentConvId) {
+    await startNewConversation(currentProjectId);
+  }
+
+  chatInput.value = "";
+  createBubble("user", text);
+  setOrbState("thinking");
+
+  const typing = document.createElement("div");
+  typing.className = "msg ai";
+  typing.innerHTML = '<span class="typing"><i></i><i></i><i></i></span>';
+  chatLog.appendChild(typing);
+  scrollChat();
+
+  let aiBubble = null;
+  let accumulated = "";
+
+  try {
+    await streamPost(
+      "/api/chat/stream",
+      {
+        conversation_id: currentConvId,
+        project_id: currentProjectId,
+        message: text,
+        research: researchMode,
+        agent_id: currentSettings.active_agent || "maya",
+        model_id: currentSettings.active_model || "gemini-2.5-flash",
+        provider: currentSettings.active_provider || "gemini",
+      },
+      {
+        meta: (d) => {
+          currentConvId = d.conversation_id;
+        },
+        delta: (d) => {
+          if (typing.parentNode) typing.remove();
+          if (!aiBubble) {
+            setOrbState("speaking");
+            aiBubble = createBubble("ai", "");
+          }
+          accumulated += d.text || "";
+          aiBubble.body.textContent = accumulated;
+          scrollChat();
+        },
+        tool: (d) => {
+          if (typing.parentNode) typing.remove();
+          if (!aiBubble) aiBubble = createBubble("ai", "");
+          appendMetaBlocks(aiBubble.el, { tool_result: d.result });
+        },
+        approval: async (d) => {
+          if (typing.parentNode) typing.remove();
+          if (!aiBubble) aiBubble = createBubble("ai", d.message || "Approval required.");
+          await handleServerApproval(d.approval, (execRes) => {
+            createBubble("ai", `Approved execution complete: ${JSON.stringify(execRes.result || execRes)}`);
+          });
+        },
+        sources: (d) => {
+          if (aiBubble) appendMetaBlocks(aiBubble.el, d);
+        },
+        error: (d) => {
+          if (typing.parentNode) typing.remove();
+          setOrbState("error");
+          createBubble("ai", d.error || "Request failed.");
+          setTimeout(() => setOrbState("idle"), 2000);
+        },
+        done: (d) => {
+          if (typing.parentNode) typing.remove();
+          if (aiBubble) {
+            appendMetaBlocks(aiBubble.el, d);
+            speakIfEnabled(d.text || accumulated);
+          }
+          setTimeout(() => setOrbState("idle"), 700);
+          loadPinnedBar();
+        },
+      },
+      activeController.signal,
+    );
+  } catch (err) {
+    if (typing.parentNode) typing.remove();
+    if (err.name !== "AbortError") {
+      setOrbState("error");
+      createBubble("ai", err.message || "Connection error.");
+      setTimeout(() => setOrbState("idle"), 2000);
+    }
+  } finally {
+    activeController = null;
+  }
+}
+
+async function renderHistorySheet() {
+  const q = document.getElementById("chatSearchInput").value.trim();
+  projectCreateBox.hidden = historyFilter !== "projects";
+  historyList.innerHTML = "";
+
+  if (historyFilter === "projects") {
+    const res = await apiJson("/api/projects");
+    const projects = (res.projects || []).filter((p) => !q || p.name.toLowerCase().includes(q.toLowerCase()));
+    if (!projects.length) {
+      const empty = document.createElement("div");
+      empty.className = "list-row";
+      empty.textContent = "No projects yet. Create one above to separate project chats from normal chats.";
+      historyList.appendChild(empty);
+      return;
+    }
+    projects.forEach((p) => {
+      const row = document.createElement("div");
+      row.className = "list-row";
+
+      const openBtn = document.createElement("button");
+      openBtn.className = "grow";
+      openBtn.style.textAlign = "left";
+      const b = document.createElement("b");
+      b.textContent = p.name;
+      const sp = document.createElement("span");
+      sp.textContent = `${p.chat_count || 0} chats · Project`;
+      openBtn.append(b, sp);
+      openBtn.addEventListener("click", () => {
+        historySheet.classList.remove("open");
+        openProjectView(p);
+      });
+
+      const pinBtn = document.createElement("button");
+      pinBtn.className = "btn-soft";
+      pinBtn.textContent = p.pinned ? "Unpin" : "Pin";
+      pinBtn.addEventListener("click", async () => {
+        await apiJson(`/api/projects/${encodeURIComponent(p.id)}`, {
+          method: "PATCH",
+          body: { pinned: !p.pinned },
+        });
+        renderHistorySheet();
+        loadPinnedBar();
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.className = "icon-btn";
+      delBtn.style.width = "32px";
+      delBtn.style.height = "32px";
+      delBtn.textContent = "✕";
+      delBtn.addEventListener("click", async () => {
+        const resDel = await apiJson(`/api/projects/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+        if (resDel.requires_approval) {
+          await handleServerApproval(resDel.approval, () => {
+            if (currentProjectId === p.id) currentProjectId = null;
+            renderHistorySheet();
+            loadPinnedBar();
+          });
+        }
+      });
+
+      row.append(openBtn, pinBtn, delBtn);
+      historyList.appendChild(row);
+    });
+    return;
+  }
+
+  const params = new URLSearchParams();
+  if (q) params.set("q", q);
+  if (historyFilter === "general") params.set("general", "1");
+  if (historyFilter === "pinned") params.set("pinned", "1");
+
+  const res = await apiJson(`/api/conversations?${params.toString()}`);
+  const convs = res.conversations || [];
+  if (!convs.length) {
+    const empty = document.createElement("div");
+    empty.className = "list-row";
+    empty.textContent = "No matching conversations.";
+    historyList.appendChild(empty);
+    return;
+  }
+
+  convs.forEach((c) => {
+    const row = document.createElement("div");
+    row.className = "list-row";
+
+    const openBtn = document.createElement("button");
+    openBtn.className = "grow";
+    openBtn.style.textAlign = "left";
+    const b = document.createElement("b");
+    b.textContent = c.title;
+    const sp = document.createElement("span");
+    sp.textContent = `${c.project_name ? "Project: " + c.project_name : "Normal Chat"} · ${c.message_count || 0} msgs`;
+    openBtn.append(b, sp);
+    openBtn.addEventListener("click", () => openConversation(c.id));
+
+    const pinBtn = document.createElement("button");
+    pinBtn.className = "btn-soft";
+    pinBtn.textContent = c.pinned ? "Unpin" : "Pin";
+    pinBtn.addEventListener("click", async () => {
+      await apiJson(`/api/conversations/${encodeURIComponent(c.id)}`, {
+        method: "PATCH",
+        body: { pinned: !c.pinned },
+      });
+      renderHistorySheet();
+      loadPinnedBar();
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.className = "icon-btn";
+    delBtn.style.width = "32px";
+    delBtn.style.height = "32px";
+    delBtn.textContent = "✕";
+    delBtn.addEventListener("click", async () => {
+      const resDel = await apiJson(`/api/conversations/${encodeURIComponent(c.id)}`, { method: "DELETE" });
+      if (resDel.requires_approval) {
+        await handleServerApproval(resDel.approval, async () => {
+          if (currentConvId === c.id) {
+            currentConvId = null;
+            chatLog.innerHTML = "";
+          }
+          await renderHistorySheet();
+          await loadPinnedBar();
+        });
+      }
+    });
+
+    row.append(openBtn, pinBtn, delBtn);
+    historyList.appendChild(row);
+  });
+}
+
+function wirePushToTalk(btn, onText) {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  btn.addEventListener("click", () => {
+    if (!SR) {
+      toast("SpeechRecognition unavailable in this browser");
+      return;
+    }
+    const rec = new SR();
+    rec.lang = "en-IN";
+    rec.interimResults = false;
+    btn.classList.add("on");
+    btn.setAttribute("aria-pressed", "true");
+    setOrbState("listening");
+    rec.onresult = (e) => {
+      const transcript = e.results?.[0]?.[0]?.transcript?.trim();
+      if (transcript) onText(transcript);
+    };
+    rec.onerror = () => toast("Voice capture unavailable or denied");
+    rec.onend = () => {
+      btn.classList.remove("on");
+      btn.setAttribute("aria-pressed", "false");
+      setOrbState("idle");
+    };
+    rec.start();
+  });
+}
+
+export async function initChat() {
+  homeInput.addEventListener("input", () => {
+    homeSend.disabled = !homeInput.value.trim();
+  });
+
+  document.getElementById("homeResearchBtn").addEventListener("click", () => {
+    if (!homeInput.value.startsWith("/research ")) {
+      homeInput.value = `/research ${homeInput.value}`;
+      homeSend.disabled = false;
+    }
+    homeInput.focus();
+  });
+
+  document.getElementById("homeComposer").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const val = homeInput.value.trim();
+    if (!val) return;
+    homeInput.value = "";
+    homeSend.disabled = true;
+    goTab("chat");
+    await sendMessage(val);
+  });
+
+  document.getElementById("chatComposer").addEventListener("submit", (e) => {
+    e.preventDefault();
+    sendMessage();
+  });
+
+  document.querySelectorAll("[data-prompt]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      goTab("chat");
+      await sendMessage(btn.dataset.prompt);
+    });
+  });
+
+  document.getElementById("newChatBtn").addEventListener("click", async () => {
+    currentProjectId = null;
+    await startNewConversation(null);
+    toast("New normal chat started");
+  });
+
+  researchBtn.addEventListener("click", async () => {
+    researchMode = !researchMode;
+    researchBtn.setAttribute("aria-pressed", String(researchMode));
+    await apiJson("/api/settings", { method: "PUT", body: { research_mode: researchMode } });
+    updateChatSubtitle();
+    toast(researchMode ? "Gemini Web Research enabled" : "Standard chat mode");
+  });
+
+  pinCurrentBtn.addEventListener("click", async () => {
+    if (!currentConvId) return;
+    const cur = await apiJson(`/api/conversations/${encodeURIComponent(currentConvId)}`);
+    const nextPinned = !cur.conversation.pinned;
+    await apiJson(`/api/conversations/${encodeURIComponent(currentConvId)}`, {
+      method: "PATCH",
+      body: { pinned: nextPinned },
+    });
+    pinCurrentBtn.style.color = nextPinned ? "var(--accent)" : "";
+    loadPinnedBar();
+    toast(nextPinned ? "Conversation pinned" : "Unpinned");
+  });
+
+  document.getElementById("openHistoryBtn").addEventListener("click", async () => {
+    historySheet.classList.add("open");
+    await renderHistorySheet();
+  });
+  document.getElementById("closeHistoryBtn").addEventListener("click", () => historySheet.classList.remove("open"));
+
+  document.querySelectorAll("[data-hist-tab]").forEach((b) => {
+    b.addEventListener("click", () => {
+      historyFilter = b.dataset.histTab;
+      document.querySelectorAll("[data-hist-tab]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+      renderHistorySheet();
+    });
+  });
+
+  document.getElementById("chatSearchInput").addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(renderHistorySheet, 180);
+  });
+
+  document.getElementById("createProjectBtn").addEventListener("click", async () => {
+    const inp = document.getElementById("newProjectName");
+    const name = inp.value.trim();
+    if (!name) return;
+    await apiJson("/api/projects", { method: "POST", body: { name } });
+    inp.value = "";
+    await renderHistorySheet();
+    await loadPinnedBar();
+    toast("Project created");
+  });
+
+  wirePushToTalk(document.getElementById("homeMic"), async (txt) => {
+    goTab("chat");
+    await sendMessage(txt);
+  });
+  wirePushToTalk(document.getElementById("chatMic"), async (txt) => {
+    await sendMessage(txt);
+  });
+
+  // Load most recent conversation or seed one
+  const list = await apiJson("/api/conversations");
+  if ((list.conversations || []).length > 0) {
+    await openConversation(list.conversations[0].id);
+  } else {
+    await startNewConversation(null);
+  }
+}

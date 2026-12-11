@@ -1,0 +1,235 @@
+"""Runtime configuration, secret storage, and security boundaries for KYROS V1."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+WEB_DIR = PROJECT_ROOT / "web"
+DATA_DIR = Path(os.environ.get("KYROS_DATA_DIR", str(PROJECT_ROOT / "data"))).expanduser().resolve()
+DB_PATH = Path(os.environ.get("KYROS_DB_PATH", str(DATA_DIR / "kyros_v1.db"))).expanduser().resolve()
+SECRETS_PATH = DATA_DIR / "secrets.json"
+BRIDGE_TOKEN_PATH = DATA_DIR / ".bridge_token"
+
+BIND_HOST = "127.0.0.1"
+DEFAULT_PORT = int(os.environ.get("KYROS_PORT", "8765") or "8765")
+
+_SECRET_RE = re.compile(
+    r"(AIza[0-9A-Za-z_-]{20,}|"
+    r"sk-[0-9A-Za-z_-]{16,}|"
+    r"gsk_[0-9A-Za-z_-]{16,}|"
+    r"ghp_[0-9A-Za-z]{20,}|"
+    r"github_pat_[0-9A-Za-z_]{20,}|"
+    r"Bearer\s+[0-9A-Za-z._~+/=-]{12,}|"
+    r"([?&]key=)[^&\s]+)",
+    re.IGNORECASE,
+)
+
+SENSITIVE_NAME_RE = re.compile(
+    r"(^|/)\.env(\.|$)|"
+    r"(^|/)\.ssh(/|$)|"
+    r"(^|/)id_(rsa|ed25519|ecdsa)|"
+    r"(^|/)\.git/config$|"
+    r"(^|/)secrets\.json$|"
+    r"(^|/)\.bridge_token$|"
+    r"\.(keystore|jks|pem|p12|key)$|"
+    r"(^|/)kyros_v1\.db(-wal|-shm)?$",
+    re.IGNORECASE,
+)
+
+
+def ensure_data_dir(data_dir: Path = DATA_DIR) -> None:
+    """Create private data directory with owner-only permissions."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(data_dir, 0o700)
+    except OSError:
+        pass
+
+
+def redact_secrets(text: str) -> str:
+    """Strip known API key / token patterns before logging or displaying output."""
+    if not text:
+        return ""
+    return _SECRET_RE.sub(lambda m: f"{m.group(2)}[REDACTED]" if m.group(2) else "[REDACTED]", text)
+
+
+def load_or_create_bridge_token(token_path: Path = BRIDGE_TOKEN_PATH) -> str:
+    """Return persistent high-entropy loopback auth token stored with 0600 permissions."""
+    env_tok = (os.environ.get("KYROS_ACCESS_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok
+    ensure_data_dir(token_path.parent)
+    if token_path.is_file():
+        existing = token_path.read_text(encoding="utf-8").strip()
+        if len(existing) >= 32:
+            return existing
+    token = secrets.token_urlsafe(32)
+    tmp = token_path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(token + "\n")
+    os.replace(tmp, token_path)
+    return token
+
+
+def generate_pairing_code() -> str:
+    """Generate an unambiguous 8-character pairing code (XXXX-XXXX) for Termux browser unlock."""
+    env_code = (os.environ.get("KYROS_PAIR_CODE") or "").strip().upper()
+    if env_code:
+        return env_code
+    alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+    raw = "".join(secrets.choice(alphabet) for _ in range(8))
+    return f"{raw[:4]}-{raw[4:]}"
+
+
+class SecretStore:
+    """Backend-only API key store (env vars + private 0600 JSON file). Never exposed to JS."""
+
+    ALLOWED_KEYS = ("gemini_api_key", "openai_api_key")
+
+    def __init__(self, path: Path = SECRETS_PATH):
+        self.path = Path(path)
+
+    def _read_file(self) -> Dict[str, str]:
+        if not self.path.is_file():
+            return {}
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return {}
+            return {
+                k: str(v).strip()
+                for k, v in data.items()
+                if k in self.ALLOWED_KEYS and isinstance(v, str) and v.strip()
+            }
+        except (OSError, ValueError):
+            return {}
+
+    def _write_file(self, payload: Dict[str, str]) -> None:
+        ensure_data_dir(self.path.parent)
+        tmp = self.path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        os.replace(tmp, self.path)
+
+    def get_key(self, name: str) -> str:
+        if name not in self.ALLOWED_KEYS:
+            return ""
+        stored = self._read_file().get(name, "")
+        if stored:
+            return stored
+        env_map = {
+            "gemini_api_key": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+            "openai_api_key": ("KYROS_OPENAI_API_KEY", "OPENAI_API_KEY"),
+        }
+        for env_name in env_map.get(name, ()):
+            val = (os.environ.get(env_name) or "").strip()
+            if val:
+                return val
+        return ""
+
+    def set_key(self, name: str, value: str) -> None:
+        if name not in self.ALLOWED_KEYS:
+            raise ValueError(f"Unsupported secret key: {name}")
+        data = self._read_file()
+        clean = (value or "").strip()
+        if clean:
+            data[name] = clean
+        else:
+            data.pop(name, None)
+        self._write_file(data)
+
+    def public_status(self) -> Dict[str, Dict[str, Any]]:
+        """Return safe configured booleans and last-4 hints without ever exposing full secrets."""
+        out: Dict[str, Dict[str, Any]] = {}
+        for name in self.ALLOWED_KEYS:
+            val = self.get_key(name)
+            source = "none"
+            if self._read_file().get(name):
+                source = "vault"
+            elif val:
+                source = "env"
+            out[name] = {
+                "configured": bool(val),
+                "source": source,
+                "hint": f"...{val[-4:]}" if len(val) >= 8 else ("set" if val else ""),
+            }
+        return out
+
+
+def parse_workspace_roots(
+    extra_roots: Optional[List[str]] = None,
+    primary_root: Optional[Path] = None,
+) -> List[Path]:
+    """Build canonical list of approved workspace roots for Termux file/git operations."""
+    candidates: List[str] = [str(primary_root or PROJECT_ROOT)]
+    env_roots = (os.environ.get("KYROS_WORKSPACES") or "").strip()
+    if env_roots:
+        for part in env_roots.replace(",", os.pathsep).split(os.pathsep):
+            if part.strip():
+                candidates.append(part.strip())
+    for item in extra_roots or []:
+        if item and item.strip():
+            candidates.append(item.strip())
+
+    resolved: List[Path] = []
+    seen = set()
+    for raw in candidates:
+        try:
+            p = Path(os.path.expanduser(raw)).resolve()
+        except OSError:
+            continue
+        if p.exists() and p.is_dir():
+            s = str(p)
+            if s not in seen and not is_sensitive_path(p):
+                seen.add(s)
+                resolved.append(p)
+    return resolved
+
+
+def is_sensitive_path(path: Path) -> bool:
+    """Return True if path points to credentials, SSH keys, env files, or KYROS secrets."""
+    norm = str(path.resolve()).replace("\\", "/")
+    return bool(SENSITIVE_NAME_RE.search(norm))
+
+
+def resolve_safe_path(raw_path: str, roots: List[Path]) -> Path:
+    """Resolve raw_path strictly within approved roots while blocking sensitive dotfiles."""
+    if not raw_path or "\x00" in raw_path:
+        raise ValueError("Invalid path.")
+    candidate = Path(os.path.expanduser(raw_path.strip()))
+    if not candidate.is_absolute():
+        candidate = roots[0] / candidate
+    resolved = candidate.resolve()
+    if is_sensitive_path(resolved):
+        raise PermissionError("Access to credential, secret, or database internals is blocked.")
+    for root in roots:
+        try:
+            resolved.relative_to(root.resolve())
+            return resolved
+        except ValueError:
+            continue
+    raise PermissionError("Path is outside approved KYROS workspace roots.")
+
+
+@dataclass
+class RuntimeConfig:
+    project_root: Path = PROJECT_ROOT
+    web_dir: Path = WEB_DIR
+    data_dir: Path = DATA_DIR
+    db_path: Path = DB_PATH
+    host: str = BIND_HOST
+    port: int = DEFAULT_PORT
+    default_gemini_model: str = (os.environ.get("GEMINI_MODEL") or "gemini-2.5-flash").strip()
+    default_openai_base_url: str = (
+        os.environ.get("KYROS_OPENAI_BASE_URL") or "http://127.0.0.1:11434/v1"
+    ).strip().rstrip("/")
+    default_openai_model: str = (os.environ.get("KYROS_OPENAI_MODEL") or "llama3.2").strip()

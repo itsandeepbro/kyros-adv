@@ -1,0 +1,10 @@
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+*.env
+__pycache__/
+*.py[cod]
+.DS_Store
+*.log
