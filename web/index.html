@@ -48,7 +48,22 @@
         <p>I'm KYROS — your Termux-native assistant. Ask, research, study, or inspect your phone cleanly.</p>
       </div>
       <div class="state-label" id="stateLabel">Idle · Ready</div>
+      <div class="state-switch" style="margin-top:12px">
+        <button type="button" id="homeLiveTalkBtn" aria-pressed="false">◎ Live Talk</button>
+        <button type="button" id="homeWakeQuickBtn" aria-pressed="false">👂 Hey KYROS: Off</button>
+      </div>
     </section>
+
+    <div class="live-talk-bar glass" id="liveTalkBar" hidden>
+      <div class="row">
+        <div class="grow">
+          <b id="liveTalkState" style="display:block;font-size:13.5px">Live Talk Ready</b>
+          <span id="liveTalkEngine" class="small muted">Engine: Auto</span>
+        </div>
+        <button type="button" class="btn-soft" id="liveTalkStopBtn">End</button>
+      </div>
+      <p class="small muted" id="liveTalkTranscript" style="margin:6px 0 0">Say anything — KYROS listens and replies automatically.</p>
+    </div>
 
     <div class="section-title">Quick actions</div>
     <div class="suggest">
@@ -89,9 +104,10 @@
       </button>
       <div class="grow">
         <h2>Chat</h2>
-        <p id="chatSub">MAYA · General Chat · gemini-2.5-flash</p>
+        <p id="chatSub">MAYA · General Chat · gemini-4-hydrogen</p>
       </div>
-      <button class="btn-soft" id="researchToggleBtn" aria-pressed="false" title="Toggle Gemini Web Research">Research</button>
+      <button class="btn-soft" id="chatLiveBtn" aria-pressed="false" title="Start Live Voice Conversation">Talk</button>
+      <button class="btn-soft" id="researchToggleBtn" aria-pressed="false" title="Toggle Web Search Research">Search</button>
       <button class="icon-btn" id="newChatBtn" aria-label="New conversation" title="New conversation">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
       </button>
@@ -250,7 +266,10 @@
       </div>
     </div>
 
-    <div class="section-title">Models &amp; AI provider</div>
+    <div class="section-title">
+      <span>Models &amp; AI providers</span>
+      <button class="btn-soft" id="fetchActiveModelsBtn" style="padding:5px 11px;font-size:11px">↻ Fetch Models</button>
+    </div>
     <div class="field select" id="modelSelect" style="margin-top:0">
       <button class="select-btn" id="modelBtn" aria-haspopup="listbox" aria-expanded="false">
         <span class="grow" id="modelValue">Gemini 2.5 Flash</span>
@@ -260,19 +279,27 @@
       <div class="select-menu" id="modelMenu" role="listbox" hidden></div>
     </div>
 
-    <div class="section-title">Agents</div>
+    <div class="section-title">
+      <span>Custom MCP Servers</span>
+      <button class="btn-soft" id="addMcpServerBtn" style="padding:5px 11px;font-size:11px">+ Connect MCP</button>
+    </div>
+    <div class="list-card glass" id="mcpServersList" style="margin-top:0"></div>
+
+    <div class="section-title">Agents (Needle 3, Artemis &amp; AI)</div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px" id="agentGrid"></div>
 
-    <div class="section-title">Tools</div>
+    <div class="section-title">Tools &amp; Offline Automation</div>
     <div class="list-card glass" id="toolsList" style="margin-top:0"></div>
     <div class="tool-output" id="toolRunOutput" hidden></div>
 
     <div class="section-title">Settings &amp; Permissions</div>
     <div class="list-card glass" style="margin-bottom:6px">
-      <button class="list-row" id="openApiSettingsBtn"><span class="ic">⌘</span><span class="grow"><b>AI &amp; API Keys</b><span id="apiKeySummary">Stored securely on backend</span></span><svg class="chev" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m9 18 6-6-6-6"/></svg></button>
+      <button class="list-row" id="openApiSettingsBtn"><span class="ic">⌘</span><span class="grow"><b>Providers, Custom APIs &amp; Web Search</b><span id="apiKeySummary">Multi-provider keys, model fetch &amp; search</span></span><svg class="chev" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m9 18 6-6-6-6"/></svg></button>
+      <button class="list-row" id="openVoiceSettingsBtn"><span class="ic">◎</span><span class="grow"><b>Live Talk &amp; Offline Termux Voice</b><span id="voiceEngineSummary">Auto (Termux STT/TTS offline only)</span></span><svg class="chev" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m9 18 6-6-6-6"/></svg></button>
+      <button class="list-row" id="openArtemisBtn"><span class="ic">⚡</span><span class="grow"><b>Artemis Apps &amp; Text Hierarchy</b><span>Offline app launcher, deep-links &amp; Phase 7 APK status</span></span><svg class="chev" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m9 18 6-6-6-6"/></svg></button>
       <button class="list-row" id="openTermuxStatusBtn"><span class="ic">◈</span><span class="grow"><b>Termux &amp; Permissions</b><span id="termuxPermSummary">Inspect bridge, workspace roots &amp; audit</span></span><svg class="chev" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m9 18 6-6-6-6"/></svg></button>
-      <div class="list-row"><span class="ic">♪</span><span class="grow"><b>Voice responses</b><span>Speak replies via TTS</span></span><button class="switch" id="voiceSwitch" role="switch" aria-checked="false" aria-label="Voice responses"></button></div>
-      <div class="list-row"><span class="ic">◷</span><span class="grow"><b>Always-on awareness</b><span id="wakeStatusText">Hey KYROS wake word · Off by default</span></span><button class="switch" id="wakeSwitch" role="switch" aria-checked="false" aria-label="Always-on awareness"></button></div>
+      <div class="list-row"><span class="ic">♪</span><span class="grow"><b>Voice responses</b><span>Speak replies in Chat &amp; Live Talk</span></span><button class="switch" id="voiceSwitch" role="switch" aria-checked="false" aria-label="Voice responses"></button></div>
+      <div class="list-row"><span class="ic">👂</span><span class="grow"><b>Always-on "KYROS" wake word</b><span id="wakeStatusText">Say "KYROS" for hands-free listen &amp; reply · Off</span></span><button class="switch" id="wakeSwitch" role="switch" aria-checked="false" aria-label="Always-on awareness"></button></div>
       <div class="list-row"><span class="ic">◐</span><span class="grow"><b>Reduced blur mode</b><span>Improves scroll FPS on budget GPUs</span></span><button class="switch" id="blurSwitch" role="switch" aria-checked="false" aria-label="Reduced blur mode"></button></div>
       <button class="list-row" id="exportBackupBtn"><span class="ic">▦</span><span class="grow"><b>Export backup JSON</b><span>Exports study &amp; chats (keys excluded)</span></span><svg class="chev" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m9 18 6-6-6-6"/></svg></button>
     </div>

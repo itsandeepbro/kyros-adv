@@ -4,6 +4,7 @@ import { apiJson, streamPost } from "./api.js";
 import { handleServerApproval } from "./approval.js";
 import { goTab, toast } from "./nav.js";
 import { setOrbState } from "./orb.js";
+import { captureVoiceTurn, configureVoice, speakResponse, toggleLiveTalk } from "./voice.js";
 
 let currentConvId = null;
 let currentProjectId = null;
@@ -29,12 +30,18 @@ export function syncChatSettings(settings) {
   currentSettings = settings || {};
   researchMode = Boolean(currentSettings.research_mode);
   researchBtn.setAttribute("aria-pressed", String(researchMode));
+  configureVoice({
+    settings: currentSettings,
+    onSendQuery: async (txt, opts = {}) => {
+      return await sendMessage(txt, opts);
+    },
+  });
   updateChatSubtitle();
 }
 
 function updateChatSubtitle(conv = null) {
   const agent = (conv?.agent_id || currentSettings.active_agent || "maya").toUpperCase();
-  const model = conv?.model_id || currentSettings.active_model || "gemini-2.5-flash";
+  const model = conv?.model_id || currentSettings.active_model || "gemini-4-hydrogen";
   const scope = conv?.project_name ? `Project: ${conv.project_name}` : "General Chat";
   const resTag = researchMode ? " · Research ON" : "";
   chatSub.textContent = `${agent} · ${scope} · ${model}${resTag}`;
@@ -46,14 +53,9 @@ function scrollChat() {
   });
 }
 
-function speakIfEnabled(text) {
-  if (!currentSettings.voice_response || !text) return;
-  if ("speechSynthesis" in window) {
-    window.speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text.slice(0, 600));
-    u.lang = "en-IN";
-    window.speechSynthesis.speak(u);
-  }
+function speakIfEnabled(text, suppress = false) {
+  if (suppress || !currentSettings.voice_response || !text) return;
+  speakResponse(text, { forceSpeak: false });
 }
 
 function createBubble(role, text = "", meta = {}) {
@@ -83,6 +85,25 @@ function appendMetaBlocks(el, meta = {}) {
     pre.className = "term-out";
     pre.textContent = `exit ${out.exit_code} (${out.duration_ms || 0}ms)\n${out.stdout || ""}${out.stderr ? "\n[stderr]\n" + out.stderr : ""}`;
     el.appendChild(pre);
+  }
+
+  const openUrl = meta.tool_result?.output?.open_url || meta.needle_result?.results?.[0]?.output?.open_url;
+  const intentUrl = meta.tool_result?.output?.launch_intent_url || meta.needle_result?.results?.[0]?.output?.launch_intent_url;
+  const launchHref = openUrl || intentUrl;
+  if (launchHref) {
+    const a = document.createElement("a");
+    a.className = "btn-soft";
+    a.style.display = "inline-block";
+    a.style.marginTop = "8px";
+    a.style.textDecoration = "none";
+    a.href = launchHref;
+    if (openUrl) {
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+    }
+    const appLabel = meta.tool_result?.output?.app || meta.needle_result?.results?.[0]?.output?.package;
+    a.textContent = openUrl ? `↗ Open ${openUrl}` : `↗ Launch ${appLabel || "App"}`;
+    el.appendChild(a);
   }
 
   const sources = Array.isArray(meta.sources) ? meta.sources : [];
@@ -204,15 +225,15 @@ export async function startNewConversation(projectId = currentProjectId) {
       title: "New conversation",
       project_id: projectId || null,
       agent_id: currentSettings.active_agent || "maya",
-      model_id: currentSettings.active_model || "gemini-2.5-flash",
+      model_id: currentSettings.active_model || "gemini-4-hydrogen",
     },
   });
   await openConversation(res.conversation.id);
 }
 
-export async function sendMessage(rawText) {
+export async function sendMessage(rawText, opts = {}) {
   const text = (rawText ?? chatInput.value).trim();
-  if (!text) return;
+  if (!text) return { text: "", error: "" };
   if (activeController) activeController.abort();
   activeController = new AbortController();
 
@@ -232,6 +253,7 @@ export async function sendMessage(rawText) {
 
   let aiBubble = null;
   let accumulated = "";
+  let finalResult = { text: "", error: "" };
 
   try {
     await streamPost(
@@ -242,7 +264,7 @@ export async function sendMessage(rawText) {
         message: text,
         research: researchMode,
         agent_id: currentSettings.active_agent || "maya",
-        model_id: currentSettings.active_model || "gemini-2.5-flash",
+        model_id: currentSettings.active_model || "gemini-4-hydrogen",
         provider: currentSettings.active_provider || "gemini",
       },
       {
@@ -262,11 +284,21 @@ export async function sendMessage(rawText) {
         tool: (d) => {
           if (typing.parentNode) typing.remove();
           if (!aiBubble) aiBubble = createBubble("ai", "");
-          appendMetaBlocks(aiBubble.el, { tool_result: d.result });
+          const isNeedle = d.tool === "needle3";
+          appendMetaBlocks(aiBubble.el, isNeedle ? { needle_result: d.result } : { tool_result: d.result });
+          const openUrl = d.result?.output?.open_url || d.result?.results?.[0]?.output?.open_url;
+          const intentUrl = d.result?.output?.launch_intent_url || d.result?.results?.[0]?.output?.launch_intent_url;
+          if (openUrl) {
+            try { window.open(openUrl, "_blank", "noopener"); } catch {}
+          } else if (intentUrl) {
+            try { window.location.href = intentUrl; } catch {}
+          }
         },
         approval: async (d) => {
           if (typing.parentNode) typing.remove();
-          if (!aiBubble) aiBubble = createBubble("ai", d.message || "Approval required.");
+          const msgTxt = d.message || "Approval required.";
+          if (!aiBubble) aiBubble = createBubble("ai", msgTxt);
+          finalResult = { text: msgTxt, error: "" };
           await handleServerApproval(d.approval, (execRes) => {
             createBubble("ai", `Approved execution complete: ${JSON.stringify(execRes.result || execRes)}`);
           });
@@ -277,14 +309,18 @@ export async function sendMessage(rawText) {
         error: (d) => {
           if (typing.parentNode) typing.remove();
           setOrbState("error");
-          createBubble("ai", d.error || "Request failed.");
+          const errMsg = d.error || "Request failed.";
+          finalResult = { text: "", error: errMsg };
+          createBubble("ai", errMsg);
           setTimeout(() => setOrbState("idle"), 2000);
         },
         done: (d) => {
           if (typing.parentNode) typing.remove();
+          const finalText = d.text || accumulated;
+          if (!finalResult.error) finalResult = { text: finalText, error: "" };
           if (aiBubble) {
             appendMetaBlocks(aiBubble.el, d);
-            speakIfEnabled(d.text || accumulated);
+            speakIfEnabled(finalText, opts.suppressAutoSpeak);
           }
           setTimeout(() => setOrbState("idle"), 700);
           loadPinnedBar();
@@ -296,12 +332,14 @@ export async function sendMessage(rawText) {
     if (typing.parentNode) typing.remove();
     if (err.name !== "AbortError") {
       setOrbState("error");
-      createBubble("ai", err.message || "Connection error.");
+      finalResult = { text: "", error: err.message || "Connection error." };
+      createBubble("ai", finalResult.error);
       setTimeout(() => setOrbState("idle"), 2000);
     }
   } finally {
     activeController = null;
   }
+  return finalResult;
 }
 
 async function renderHistorySheet() {
@@ -436,29 +474,21 @@ async function renderHistorySheet() {
 }
 
 function wirePushToTalk(btn, onText) {
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  btn.addEventListener("click", () => {
-    if (!SR) {
-      toast("SpeechRecognition unavailable in this browser");
-      return;
-    }
-    const rec = new SR();
-    rec.lang = "en-IN";
-    rec.interimResults = false;
+  btn.addEventListener("click", async () => {
     btn.classList.add("on");
     btn.setAttribute("aria-pressed", "true");
     setOrbState("listening");
-    rec.onresult = (e) => {
-      const transcript = e.results?.[0]?.[0]?.transcript?.trim();
-      if (transcript) onText(transcript);
-    };
-    rec.onerror = () => toast("Voice capture unavailable or denied");
-    rec.onend = () => {
+    try {
+      const cap = await captureVoiceTurn({ timeoutMs: 12000 });
+      if (cap.ok && cap.text) await onText(cap.text);
+      else toast("No speech detected");
+    } catch (err) {
+      toast(err.message || "Voice capture unavailable");
+    } finally {
       btn.classList.remove("on");
       btn.setAttribute("aria-pressed", "false");
       setOrbState("idle");
-    };
-    rec.start();
+    }
   });
 }
 
@@ -561,6 +591,7 @@ export async function initChat() {
   wirePushToTalk(document.getElementById("chatMic"), async (txt) => {
     await sendMessage(txt);
   });
+  document.getElementById("chatLiveBtn").addEventListener("click", toggleLiveTalk);
 
   // Load most recent conversation or seed one
   const list = await apiJson("/api/conversations");

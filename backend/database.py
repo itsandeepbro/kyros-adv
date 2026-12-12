@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     title TEXT NOT NULL,
     project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
     agent_id TEXT NOT NULL DEFAULT 'maya',
-    model_id TEXT NOT NULL DEFAULT 'gemini-2.5-flash',
+    model_id TEXT NOT NULL DEFAULT 'gemini-3.5-flash',
     pinned INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -156,10 +156,50 @@ CREATE TABLE IF NOT EXISTS import_logs (
     imported_counts_json TEXT NOT NULL,
     imported_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS providers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('gemini', 'openai_compat', 'anthropic')),
+    base_url TEXT NOT NULL,
+    models_path TEXT NOT NULL DEFAULT '/models',
+    auth_header TEXT NOT NULL DEFAULT 'Authorization',
+    auth_prefix TEXT NOT NULL DEFAULT 'Bearer ',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    is_builtin INTEGER NOT NULL DEFAULT 0,
+    last_fetched_at TEXT NOT NULL DEFAULT '',
+    fetch_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS provider_models (
+    provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+    model_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    supports_tools INTEGER NOT NULL DEFAULT 0,
+    supports_search INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'builtin',
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY(provider_id, model_id)
+);
+
+CREATE TABLE IF NOT EXISTS mcp_servers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    transport TEXT NOT NULL CHECK(transport IN ('http', 'sse', 'raw_http', 'raw_stdio')),
+    endpoint TEXT NOT NULL,
+    headers_json TEXT NOT NULL DEFAULT '{}',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    approved INTEGER NOT NULL DEFAULT 1,
+    last_status TEXT NOT NULL DEFAULT 'untested',
+    last_error TEXT NOT NULL DEFAULT '',
+    tools_cache_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
 """
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
-    "active_model": "gemini-2.5-flash",
+    "active_model": "gemini-4-hydrogen",
     "active_provider": "gemini",
     "active_agent": "maya",
     "openai_base_url": "http://127.0.0.1:11434/v1",
@@ -167,12 +207,114 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "theme_index": 0,
     "reduced_blur": False,
     "voice_response": False,
+    "voice_engine_mode": "auto",
+    "tts_engine": "",
     "wake_word_enabled": False,
     "research_mode": False,
+    "search_provider": "auto",
+    "search_base_url": "",
     "study_class": "10",
     "morning_routine": True,
     "focus_mode": False,
+    "system_prompt": (
+        "You are KYROS (Kairos), an offline-capable J.A.R.V.I.S.-style personal AI assistant "
+        "created by Mr. Sandeep Kumar. Be calm, concise, loyal, and context-aware."
+    ),
 }
+
+BUILTIN_PROVIDERS: List[Dict[str, Any]] = [
+    {
+        "id": "gemini",
+        "name": "Google Gemini",
+        "kind": "gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "models_path": "/models",
+        "auth_header": "x-goog-api-key",
+        "auth_prefix": "",
+        "models": [
+            ("gemini-4-hydrogen", "Gemini 4 Hydrogen (Flagship Free)", 1),
+            ("gemini-3.8-flash", "Gemini 3.8 Flash (Balanced Free)", 1),
+            ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite (High RPM)", 1),
+            ("gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite (Fast)", 1),
+        ],
+    },
+    {
+        "id": "openai",
+        "name": "OpenAI",
+        "kind": "openai_compat",
+        "base_url": "https://api.openai.com/v1",
+        "models_path": "/models",
+        "auth_header": "Authorization",
+        "auth_prefix": "Bearer ",
+        "models": [
+            ("gpt-4o-mini", "GPT-4o mini", 0),
+            ("gpt-4o", "GPT-4o", 0),
+        ],
+    },
+    {
+        "id": "anthropic",
+        "name": "Anthropic Claude",
+        "kind": "anthropic",
+        "base_url": "https://api.anthropic.com/v1",
+        "models_path": "/models",
+        "auth_header": "x-api-key",
+        "auth_prefix": "",
+        "models": [
+            ("claude-sonnet-4-20250514", "Claude Sonnet 4", 0),
+            ("claude-3-5-haiku-latest", "Claude 3.5 Haiku", 0),
+        ],
+    },
+    {
+        "id": "openrouter",
+        "name": "OpenRouter",
+        "kind": "openai_compat",
+        "base_url": "https://openrouter.ai/api/v1",
+        "models_path": "/models",
+        "auth_header": "Authorization",
+        "auth_prefix": "Bearer ",
+        "models": [
+            ("google/gemini-2.5-flash", "OpenRouter · Gemini 2.5 Flash", 0),
+            ("anthropic/claude-sonnet-4", "OpenRouter · Claude Sonnet 4", 0),
+        ],
+    },
+    {
+        "id": "groq",
+        "name": "Groq",
+        "kind": "openai_compat",
+        "base_url": "https://api.groq.com/openai/v1",
+        "models_path": "/models",
+        "auth_header": "Authorization",
+        "auth_prefix": "Bearer ",
+        "models": [
+            ("llama-3.3-70b-versatile", "Llama 3.3 70B Versatile", 0),
+            ("llama-3.1-8b-instant", "Llama 3.1 8B Instant", 0),
+        ],
+    },
+    {
+        "id": "ollama",
+        "name": "Ollama / Local Endpoint",
+        "kind": "openai_compat",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "models_path": "/models",
+        "auth_header": "Authorization",
+        "auth_prefix": "Bearer ",
+        "models": [
+            ("llama3.2", "Ollama · Llama 3.2 (Local)", 0),
+        ],
+    },
+    {
+        "id": "local-lfm",
+        "name": "Local LFM2.5-230M (llama.cpp)",
+        "kind": "openai_compat",
+        "base_url": "http://127.0.0.1:8080/v1",
+        "models_path": "/models",
+        "auth_header": "Authorization",
+        "auth_prefix": "Bearer ",
+        "models": [
+            ("LFM2.5-230M-Q4_K_M.gguf", "LFM2.5-230M (Offline llama.cpp)", 0),
+        ],
+    },
+]
 
 
 def now_iso() -> str:
@@ -220,6 +362,29 @@ class KyrosDatabase:
                     "INSERT OR IGNORE INTO settings(key, value, updated_at) VALUES(?, ?, ?)",
                     (key, json.dumps(val), ts),
                 )
+            for p in BUILTIN_PROVIDERS:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO providers(
+                        id, name, kind, base_url, models_path, auth_header, auth_prefix, enabled, is_builtin, created_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, 1, 1, ?)
+                    """,
+                    (p["id"], p["name"], p["kind"], p["base_url"], p["models_path"], p["auth_header"], p["auth_prefix"], ts),
+                )
+                for mid, label, supports_search in p["models"]:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO provider_models(
+                            provider_id, model_id, label, supports_tools, supports_search, source, fetched_at
+                        ) VALUES(?, ?, ?, 0, ?, 'builtin', ?)
+                        """,
+                        (p["id"], mid, label, supports_search, ts),
+                    )
+            # Upgrade legacy default active_model if still on old 2.5-flash seed
+            conn.execute(
+                "UPDATE settings SET value = ?, updated_at = ? WHERE key = 'active_model' AND value = ?",
+                (json.dumps("gemini-4-hydrogen"), ts, json.dumps("gemini-2.5-flash")),
+            )
 
     # ------------------------------------------------------------------ settings
     def get_all_settings(self) -> Dict[str, Any]:
@@ -232,7 +397,7 @@ class KyrosDatabase:
             except ValueError:
                 out[row["key"]] = row["value"]
         # Hard guard: never store or return API keys inside settings table
-        for forbidden in ("gemini_api_key", "openai_api_key", "api_key"):
+        for forbidden in ("gemini_api_key", "openai_api_key", "search_api_key", "api_key"):
             out.pop(forbidden, None)
         return out
 
@@ -247,6 +412,11 @@ class KyrosDatabase:
                     ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
                     """,
                     (key, json.dumps(val), ts),
+                )
+            if "openai_base_url" in clean and str(clean["openai_base_url"] or "").strip():
+                conn.execute(
+                    "UPDATE providers SET base_url = ? WHERE id = 'ollama'",
+                    (str(clean["openai_base_url"]).strip().rstrip("/"),),
                 )
         return self.get_all_settings()
 
@@ -822,13 +992,281 @@ class KyrosDatabase:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    # ------------------------------------------------------------------ providers & models
+    def list_providers(self) -> List[Dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT p.*,
+                       (SELECT COUNT(*) FROM provider_models m WHERE m.provider_id = p.id) AS model_count
+                FROM providers p
+                ORDER BY p.is_builtin DESC, p.created_at ASC
+                """
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["enabled"] = bool(d["enabled"])
+            d["is_builtin"] = bool(d["is_builtin"])
+            out.append(d)
+        return out
+
+    def get_provider(self, provider_id: str) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM providers WHERE id = ?", (provider_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["enabled"] = bool(d["enabled"])
+        d["is_builtin"] = bool(d["is_builtin"])
+        return d
+
+    def create_provider(
+        self,
+        name: str,
+        kind: str,
+        base_url: str,
+        models_path: str = "/models",
+        auth_header: str = "Authorization",
+        auth_prefix: str = "Bearer ",
+        initial_model: str = "",
+        provider_id: str = "",
+    ) -> Dict[str, Any]:
+        pid = provider_id or make_id("prov")
+        ts = now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO providers(
+                    id, name, kind, base_url, models_path, auth_header, auth_prefix, enabled, is_builtin, created_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, 1, 0, ?)
+                """,
+                (pid, name.strip(), kind, base_url.strip().rstrip("/"), models_path.strip() or "/models", auth_header.strip() or "Authorization", auth_prefix, ts),
+            )
+            if initial_model.strip():
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO provider_models(provider_id, model_id, label, supports_tools, supports_search, source, fetched_at)
+                    VALUES(?, ?, ?, 0, ?, 'manual', ?)
+                    """,
+                    (pid, initial_model.strip(), f"{name.strip()} · {initial_model.strip()}", 1 if kind == "gemini" else 0, ts),
+                )
+        return self.get_provider(pid)  # type: ignore[return-value]
+
+    def update_provider(self, provider_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        cur = self.get_provider(provider_id)
+        if not cur:
+            return None
+        name = str(patch["name"]).strip() if "name" in patch and str(patch["name"]).strip() else cur["name"]
+        kind = str(patch.get("kind") or cur["kind"])
+        if kind not in ("gemini", "openai_compat", "anthropic"):
+            kind = cur["kind"]
+        base_url = str(patch["base_url"]).strip().rstrip("/") if "base_url" in patch and str(patch["base_url"]).strip() else cur["base_url"]
+        models_path = str(patch.get("models_path") or cur["models_path"]).strip()
+        auth_header = str(patch.get("auth_header") or cur["auth_header"]).strip()
+        auth_prefix = str(patch["auth_prefix"]) if "auth_prefix" in patch else cur["auth_prefix"]
+        enabled = int(bool(patch["enabled"])) if "enabled" in patch else int(cur["enabled"])
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE providers
+                SET name=?, kind=?, base_url=?, models_path=?, auth_header=?, auth_prefix=?, enabled=?
+                WHERE id=?
+                """,
+                (name, kind, base_url, models_path, auth_header, auth_prefix, enabled, provider_id),
+            )
+        return self.get_provider(provider_id)
+
+    def delete_provider(self, provider_id: str) -> bool:
+        cur = self.get_provider(provider_id)
+        if not cur or cur["is_builtin"]:
+            return False
+        with self.connect() as conn:
+            cur_q = conn.execute("DELETE FROM providers WHERE id = ? AND is_builtin = 0", (provider_id,))
+            return cur_q.rowcount > 0
+
+    def save_fetched_models(
+        self, provider_id: str, models: List[Dict[str, Any]], error: str = ""
+    ) -> List[Dict[str, Any]]:
+        ts = now_iso()
+        with self.connect() as conn:
+            if error:
+                conn.execute(
+                    "UPDATE providers SET fetch_error=? WHERE id=?",
+                    (error[:400], provider_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE providers SET last_fetched_at=?, fetch_error='' WHERE id=?",
+                    (ts, provider_id),
+                )
+                if models:
+                    conn.execute(
+                        "DELETE FROM provider_models WHERE provider_id = ? AND source = 'api'",
+                        (provider_id,),
+                    )
+                    for m in models:
+                        mid = str(m.get("id") or "").strip()
+                        if not mid:
+                            continue
+                        label = str(m.get("label") or mid).strip()
+                        conn.execute(
+                            """
+                            INSERT INTO provider_models(provider_id, model_id, label, supports_tools, supports_search, source, fetched_at)
+                            VALUES(?, ?, ?, ?, ?, 'api', ?)
+                            ON CONFLICT(provider_id, model_id) DO UPDATE SET
+                              label=excluded.label,
+                              supports_search=excluded.supports_search,
+                              source='api',
+                              fetched_at=excluded.fetched_at
+                            """,
+                            (
+                                provider_id,
+                                mid,
+                                label,
+                                int(bool(m.get("supports_tools"))),
+                                int(bool(m.get("supports_search"))),
+                                ts,
+                            ),
+                        )
+        return self.list_provider_models(provider_id)
+
+    def list_provider_models(self, provider_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self.connect() as conn:
+            if provider_id:
+                rows = conn.execute(
+                    "SELECT * FROM provider_models WHERE provider_id = ? ORDER BY source='api' DESC, label ASC",
+                    (provider_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT m.*, p.name AS provider_name, p.kind AS provider_kind, p.base_url AS provider_base_url, p.enabled AS provider_enabled
+                    FROM provider_models m
+                    JOIN providers p ON p.id = m.provider_id
+                    ORDER BY p.is_builtin DESC, p.name ASC, m.source='api' DESC, m.label ASC
+                    """
+                ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["supports_tools"] = bool(d["supports_tools"])
+            d["supports_search"] = bool(d["supports_search"])
+            if "provider_enabled" in d:
+                d["provider_enabled"] = bool(d["provider_enabled"])
+            out.append(d)
+        return out
+
+    # ------------------------------------------------------------------ MCP servers
+    def list_mcp_servers(self) -> List[Dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM mcp_servers ORDER BY updated_at DESC, name ASC").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["enabled"] = bool(d["enabled"])
+            d["approved"] = bool(d["approved"])
+            try:
+                d["headers"] = json.loads(d.pop("headers_json") or "{}")
+            except ValueError:
+                d["headers"] = {}
+            try:
+                d["tools"] = json.loads(d.pop("tools_cache_json") or "[]")
+            except ValueError:
+                d["tools"] = []
+            out.append(d)
+        return out
+
+    def get_mcp_server(self, server_id: str) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (server_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["enabled"] = bool(d["enabled"])
+        d["approved"] = bool(d["approved"])
+        try:
+            d["headers"] = json.loads(d.pop("headers_json") or "{}")
+        except ValueError:
+            d["headers"] = {}
+        try:
+            d["tools"] = json.loads(d.pop("tools_cache_json") or "[]")
+        except ValueError:
+            d["tools"] = []
+        return d
+
+    def create_mcp_server(
+        self,
+        name: str,
+        transport: str,
+        endpoint: str,
+        headers: Optional[Dict[str, str]] = None,
+        approved: bool = True,
+        enabled: bool = True,
+    ) -> Dict[str, Any]:
+        sid = make_id("mcp")
+        ts = now_iso()
+        clean_headers = {str(k): str(v) for k, v in (headers or {}).items() if str(k).lower() != "authorization"}
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO mcp_servers(id, name, transport, endpoint, headers_json, enabled, approved, updated_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (sid, name.strip(), transport, endpoint.strip(), json.dumps(clean_headers), int(enabled), int(approved), ts),
+            )
+        return self.get_mcp_server(sid)  # type: ignore[return-value]
+
+    def update_mcp_server(self, server_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        cur = self.get_mcp_server(server_id)
+        if not cur:
+            return None
+        name = str(patch["name"]).strip() if "name" in patch and str(patch["name"]).strip() else cur["name"]
+        transport = str(patch.get("transport") or cur["transport"])
+        if transport not in ("http", "sse", "raw_http", "raw_stdio"):
+            transport = cur["transport"]
+        endpoint = str(patch["endpoint"]).strip() if "endpoint" in patch and str(patch["endpoint"]).strip() else cur["endpoint"]
+        enabled = int(bool(patch["enabled"])) if "enabled" in patch else int(cur["enabled"])
+        approved = int(bool(patch["approved"])) if "approved" in patch else int(cur["approved"])
+        last_status = str(patch.get("last_status", cur["last_status"]))
+        last_error = str(patch.get("last_error", cur["last_error"]))[:400]
+        tools_cache = patch.get("tools", cur["tools"])
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE mcp_servers
+                SET name=?, transport=?, endpoint=?, enabled=?, approved=?, last_status=?, last_error=?, tools_cache_json=?, updated_at=?
+                WHERE id=?
+                """,
+                (
+                    name,
+                    transport,
+                    endpoint,
+                    enabled,
+                    approved,
+                    last_status,
+                    last_error,
+                    json.dumps(tools_cache, ensure_ascii=False),
+                    now_iso(),
+                    server_id,
+                ),
+            )
+        return self.get_mcp_server(server_id)
+
+    def delete_mcp_server(self, server_id: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM mcp_servers WHERE id = ?", (server_id,))
+            return cur.rowcount > 0
+
     def export_backup_json(self) -> str:
-        """Export user study, projects, and chat history safely without any API keys or tokens."""
+        """Export user study, projects, providers metadata, and chat history without any API keys or tokens."""
         with self.connect() as conn:
             payload = {
                 "format": "kyros-v1-backup",
                 "exported_at": now_iso(),
                 "settings": self.get_all_settings(),
+                "providers": self.list_providers(),
+                "mcp_servers": self.list_mcp_servers(),
                 "projects": [dict(r) for r in conn.execute("SELECT * FROM projects").fetchall()],
                 "conversations": [dict(r) for r in conn.execute("SELECT * FROM conversations").fetchall()],
                 "messages": [dict(r) for r in conn.execute("SELECT * FROM messages").fetchall()],

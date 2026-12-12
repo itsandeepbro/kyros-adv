@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -22,12 +23,14 @@ DEFAULT_PORT = int(os.environ.get("KYROS_PORT", "8765") or "8765")
 
 _SECRET_RE = re.compile(
     r"(AIza[0-9A-Za-z_-]{20,}|"
+    r"sk-ant-[0-9A-Za-z_-]{16,}|"
+    r"sk-or-[0-9A-Za-z_-]{16,}|"
     r"sk-[0-9A-Za-z_-]{16,}|"
     r"gsk_[0-9A-Za-z_-]{16,}|"
     r"ghp_[0-9A-Za-z]{20,}|"
     r"github_pat_[0-9A-Za-z_]{20,}|"
     r"Bearer\s+[0-9A-Za-z._~+/=-]{12,}|"
-    r"([?&]key=)[^&\s]+)",
+    r"([?&](?:key|api_key)=)[^&\s]+)",
     re.IGNORECASE,
 )
 
@@ -90,12 +93,33 @@ def generate_pairing_code() -> str:
 
 
 class SecretStore:
-    """Backend-only API key store (env vars + private 0600 JSON file). Never exposed to JS."""
+    """Backend-only API key & token store (env vars + private 0600 JSON). Never exposed to JS."""
 
-    ALLOWED_KEYS = ("gemini_api_key", "openai_api_key")
+    ALLOWED_KEYS = ("gemini_api_key", "openai_api_key", "search_api_key")
+    DYNAMIC_KEY_RE = re.compile(r"^(?:provider|mcp):[A-Za-z0-9_.-]{1,64}$")
+    ALIASES = {
+        "provider:gemini": "gemini_api_key",
+        "provider:openai": "openai_api_key",
+    }
+    ENV_MAP = {
+        "gemini_api_key": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        "openai_api_key": ("KYROS_OPENAI_API_KEY", "OPENAI_API_KEY"),
+        "provider:anthropic": ("ANTHROPIC_API_KEY",),
+        "provider:openrouter": ("OPENROUTER_API_KEY",),
+        "provider:groq": ("GROQ_API_KEY",),
+        "search_api_key": ("KYROS_SEARCH_API_KEY", "BRAVE_API_KEY", "TAVILY_API_KEY", "SERPER_API_KEY"),
+    }
 
     def __init__(self, path: Path = SECRETS_PATH):
         self.path = Path(path)
+
+    def _canon_key(self, name: str) -> str:
+        clean = (name or "").strip()
+        return self.ALIASES.get(clean, clean)
+
+    def is_allowed_key(self, name: str) -> bool:
+        canon = self._canon_key(name)
+        return canon in self.ALLOWED_KEYS or bool(self.DYNAMIC_KEY_RE.match(canon))
 
     def _read_file(self) -> Dict[str, str]:
         if not self.path.is_file():
@@ -104,11 +128,12 @@ class SecretStore:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return {}
-            return {
-                k: str(v).strip()
-                for k, v in data.items()
-                if k in self.ALLOWED_KEYS and isinstance(v, str) and v.strip()
-            }
+            out: Dict[str, str] = {}
+            for k, v in data.items():
+                canon = self._canon_key(str(k))
+                if self.is_allowed_key(canon) and isinstance(v, str) and v.strip():
+                    out[canon] = v.strip()
+            return out
         except (OSError, ValueError):
             return {}
 
@@ -121,48 +146,81 @@ class SecretStore:
         os.replace(tmp, self.path)
 
     def get_key(self, name: str) -> str:
-        if name not in self.ALLOWED_KEYS:
+        canon = self._canon_key(name)
+        if not self.is_allowed_key(canon):
             return ""
-        stored = self._read_file().get(name, "")
+        stored = self._read_file().get(canon, "")
         if stored:
             return stored
-        env_map = {
-            "gemini_api_key": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
-            "openai_api_key": ("KYROS_OPENAI_API_KEY", "OPENAI_API_KEY"),
-        }
-        for env_name in env_map.get(name, ()):
+        for env_name in self.ENV_MAP.get(canon, ()):
             val = (os.environ.get(env_name) or "").strip()
             if val:
                 return val
         return ""
 
     def set_key(self, name: str, value: str) -> None:
-        if name not in self.ALLOWED_KEYS:
+        canon = self._canon_key(name)
+        if not self.is_allowed_key(canon):
             raise ValueError(f"Unsupported secret key: {name}")
         data = self._read_file()
         clean = (value or "").strip()
         if clean:
-            data[name] = clean
+            data[canon] = clean
         else:
-            data.pop(name, None)
+            data.pop(canon, None)
         self._write_file(data)
 
-    def public_status(self) -> Dict[str, Dict[str, Any]]:
+    def get_provider_key(self, provider_id: str) -> str:
+        return self.get_key(f"provider:{provider_id}")
+
+    def set_provider_key(self, provider_id: str, value: str) -> None:
+        self.set_key(f"provider:{provider_id}", value)
+
+    def get_mcp_token(self, server_id: str) -> str:
+        return self.get_key(f"mcp:{server_id}")
+
+    def set_mcp_token(self, server_id: str, value: str) -> None:
+        self.set_key(f"mcp:{server_id}", value)
+
+    def status_for(self, name: str) -> Dict[str, Any]:
+        canon = self._canon_key(name)
+        file_map = self._read_file()
+        val = self.get_key(canon)
+        source = "none"
+        if file_map.get(canon):
+            source = "vault"
+        elif val:
+            source = "env"
+        return {
+            "configured": bool(val),
+            "source": source,
+            "hint": f"...{val[-4:]}" if len(val) >= 8 else ("set" if val else ""),
+        }
+
+    def public_status(self, extra_keys: Optional[List[str]] = None) -> Dict[str, Dict[str, Any]]:
         """Return safe configured booleans and last-4 hints without ever exposing full secrets."""
-        out: Dict[str, Dict[str, Any]] = {}
-        for name in self.ALLOWED_KEYS:
-            val = self.get_key(name)
-            source = "none"
-            if self._read_file().get(name):
-                source = "vault"
-            elif val:
-                source = "env"
-            out[name] = {
-                "configured": bool(val),
-                "source": source,
-                "hint": f"...{val[-4:]}" if len(val) >= 8 else ("set" if val else ""),
-            }
-        return out
+        keys = list(self.ALLOWED_KEYS)
+        for k in list(self._read_file().keys()) + list(self.ENV_MAP.keys()) + list(extra_keys or []):
+            canon = self._canon_key(k)
+            if self.is_allowed_key(canon) and canon not in keys:
+                keys.append(canon)
+        return {k: self.status_for(k) for k in keys}
+
+
+def validate_endpoint_url(raw_url: str, allow_tcp_loopback: bool = False) -> str:
+    """Allow remote HTTPS URLs or HTTP (and optional TCP) strictly on loopback hosts."""
+    cleaned = (raw_url or "").strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    allowed_schemes = ("http", "https", "tcp") if allow_tcp_loopback else ("http", "https")
+    if parsed.scheme not in allowed_schemes:
+        raise ValueError(f"Endpoint URL must start with {'/'.join(s + '://' for s in allowed_schemes)}")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError("Endpoint URL must contain a valid hostname.")
+    is_loopback = host in ("127.0.0.1", "localhost", "::1")
+    if parsed.scheme in ("http", "tcp") and not is_loopback:
+        raise ValueError("Remote endpoints must use HTTPS; plain HTTP/TCP is restricted to 127.0.0.1/localhost.")
+    return cleaned.rstrip("/")
 
 
 def parse_workspace_roots(
@@ -228,8 +286,8 @@ class RuntimeConfig:
     db_path: Path = DB_PATH
     host: str = BIND_HOST
     port: int = DEFAULT_PORT
-    default_gemini_model: str = (os.environ.get("GEMINI_MODEL") or "gemini-2.5-flash").strip()
+    default_gemini_model: str = (os.environ.get("GEMINI_MODEL") or "gemini-4-hydrogen").strip()
     default_openai_base_url: str = (
         os.environ.get("KYROS_OPENAI_BASE_URL") or "http://127.0.0.1:11434/v1"
     ).strip().rstrip("/")
-    default_openai_model: str = (os.environ.get("KYROS_OPENAI_MODEL") or "llama3.2").strip()
+    default_openai_model: str = (os.environ.get("KYROS_OPENAI_MODEL") or "chat-gpt 6").strip()

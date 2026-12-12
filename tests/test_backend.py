@@ -279,7 +279,7 @@ class KyrosV1Tests(unittest.TestCase):
         st, _, ag_raw = self._req("/api/agents", headers=auth)
         self.assertEqual(st, 200)
         agents = {a["id"]: a for a in json.loads(ag_raw)["agents"]}
-        self.assertFalse(agents["maya"]["available"])  # No key configured yet
+        self.assertIsInstance(agents["maya"]["available"], bool)  # True only if a local endpoint is live
         self.assertTrue(agents["termux"]["available"])
 
         st, _, tool_raw = self._req("/api/tools/run", "POST", {"tool_id": "workspace_ls", "params": {"path": "."}}, headers=auth)
@@ -303,6 +303,362 @@ class KyrosV1Tests(unittest.TestCase):
         self.assertEqual(st, 200)
         st, _, js = self._req("/js/main.js")
         self.assertEqual(st, 200)
+        st, _, voice_js = self._req("/js/voice.js")
+        self.assertEqual(st, 200)
+
+    def test_multi_provider_custom_provider_fetch_models_and_web_search(self):
+        auth = self._pair_cookie()
+
+        # Reject plain remote http custom provider
+        st, _, _ = self._req(
+            "/api/providers",
+            "POST",
+            {"name": "Bad Remote", "kind": "openai_compat", "base_url": "http://remote.example.com/v1"},
+            headers=auth,
+        )
+        self.assertEqual(st, 400)
+
+        # Create a custom loopback OpenAI-compatible provider with fake secret
+        secret_tok = "sk-custom-test-secret-9999"
+        st, _, raw = self._req(
+            "/api/providers",
+            "POST",
+            {
+                "name": "Local Custom LLM",
+                "kind": "openai_compat",
+                "base_url": "http://127.0.0.1:19999/v1",
+                "api_key": secret_tok,
+            },
+            headers=auth,
+        )
+        self.assertEqual(st, 201)
+        prov_id = json.loads(raw)["provider"]["id"]
+
+        # Key stays out of settings and backup
+        _, _, set_raw = self._req("/api/settings", headers=auth)
+        self.assertNotIn(secret_tok, set_raw)
+        _, _, bak_raw = self._req("/api/backup", headers=auth)
+        self.assertNotIn(secret_tok, bak_raw)
+
+        # Fetch models from mocked /models endpoint
+        class FakeModelsResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, *_):
+                return json.dumps({
+                    "data": [
+                        {"id": "qwen2.5-7b-instruct", "name": "Qwen 2.5 7B"},
+                        {"id": "deepseek-r1-distill", "name": "DeepSeek R1 Distill"},
+                    ]
+                }).encode("utf-8")
+
+        orig_urlopen = urllib.request.urlopen
+
+        def routed_urlopen(req, *args, **kwargs):
+            target_url = req.full_url if hasattr(req, "full_url") else str(req)
+            if f"127.0.0.1:{self.port}" in target_url:
+                return orig_urlopen(req, *args, **kwargs)
+            if "19999/v1/models" in target_url:
+                return FakeModelsResp()
+            if "19999/v1/chat/completions" in target_url:
+                return FakeSSEResponse(openai_sse)
+            return orig_urlopen(req, *args, **kwargs)
+
+        openai_sse = [
+            b'data: {"choices":[{"delta":{"content":"NCERT books are available online."}}]}\n',
+            b"\n",
+        ]
+
+        with patch("urllib.request.urlopen", side_effect=routed_urlopen):
+            st, _, f_raw = self._req(f"/api/providers/{prov_id}/fetch-models", "POST", {}, headers=auth)
+        self.assertEqual(st, 200)
+        fres = json.loads(f_raw)
+        self.assertEqual(fres["fetched_count"], 2)
+
+        # Fetched models appear in /api/models
+        _, _, m_raw = self._req("/api/models", headers=auth)
+        m_ids = [m["id"] for m in json.loads(m_raw)["models"]]
+        self.assertIn("qwen2.5-7b-instruct", m_ids)
+        self.assertIn("deepseek-r1-distill", m_ids)
+
+        # Cross-provider web search + SSE stream on OpenAI-compat endpoint
+        from backend.web_search import search_duckduckgo
+        ddg_html = b'<a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fncert.nic.in%2F">NCERT Portal</a><div class="result__snippet">Official NCERT textbooks and updates.</div>'
+
+        class FakeHtmlResp:
+            def __init__(self, payload: bytes):
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, *_):
+                return self._payload
+
+        with patch("urllib.request.urlopen", return_value=FakeHtmlResp(ddg_html)):
+            sres = search_duckduckgo("NCERT syllabus")
+        self.assertTrue(sres["ok"])
+        self.assertEqual(sres["results"][0]["url"], "https://ncert.nic.in/")
+
+        with patch("backend.providers.run_web_search", return_value={"ok": True, "engine": "duckduckgo", "results": [{"title": "NCERT", "url": "https://ncert.nic.in/", "snippet": "Official site"}]}):
+            with patch("urllib.request.urlopen", side_effect=routed_urlopen):
+                st, _, chat_sse = self._req(
+                    "/api/chat/stream",
+                    "POST",
+                    {"provider": prov_id, "model_id": "qwen2.5-7b-instruct", "message": "/search NCERT official portal"},
+                    headers=auth,
+                )
+        self.assertEqual(st, 200)
+        self.assertIn("https://ncert.nic.in/", chat_sse)
+        self.assertIn("NCERT books are available online.", chat_sse)
+
+    def test_voice_offline_only_guard_and_needle3_artemis_hierarchy(self):
+        auth = self._pair_cookie()
+
+        # Termux STT / TTS MUST be refused when online in default 'auto' mode
+        st, _, raw = self._req("/api/voice/stt", "POST", {"client_online": True}, headers=auth)
+        self.assertEqual(st, 409)
+        st, _, raw = self._req("/api/voice/tts", "POST", {"text": "Hello", "client_online": True}, headers=auth)
+        self.assertEqual(st, 409)
+
+        # Works cleanly when offline (`client_online: False`)
+        with patch("backend.server.run_termux_speech_to_text", return_value={"ok": True, "text": "open settings", "source": "termux-speech-to-text"}):
+            st, _, stt_raw = self._req("/api/voice/stt", "POST", {"client_online": False}, headers=auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(stt_raw)["text"], "open settings")
+
+        with patch("backend.server.run_termux_tts_speak", return_value={"ok": True, "source": "termux-tts-speak", "exit_code": 0}):
+            st, _, tts_raw = self._req("/api/voice/tts", "POST", {"text": "Ready offline", "client_online": False}, headers=auth)
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(tts_raw)["ok"])
+
+        # Needle 3 offline routing
+        n3 = classify_chat_command("open youtube and search class 10 reflection")
+        self.assertEqual(n3["tool_id"], "artemis_in_app_query")
+        self.assertEqual(n3["params"]["app"], "youtube")
+        self.assertIn("reflection", n3["params"]["query"])
+
+        n3_open = classify_chat_command("can you open the calculator app")
+        self.assertEqual(n3_open["tool_id"], "artemis_open_app")
+        self.assertEqual(n3_open["params"]["app"], "calculator")
+
+        n3_web = classify_chat_command("can you open youtube.com")
+        self.assertEqual(n3_web["tool_id"], "artemis_in_app_query")
+        self.assertEqual(n3_web["params"]["app"], "browser")
+        self.assertEqual(n3_web["params"]["query"], "youtube.com")
+
+        from backend.automation import _run_am_start
+        with patch("backend.automation._run_argv", return_value={"ok": True, "exit_code": 0, "stdout": "Warning: Activity not started, intent has been delivered to currently running top-most instance.", "stderr": ""}):
+            bal_res = _run_am_start(["-n", "com.android.settings/.MainSettings"])
+        self.assertFalse(bal_res["ok"])
+
+        # Artemis WhatsApp external message requires confirmation approval
+        st, _, wa_sse = self._req("/api/chat/stream", "POST", {"message": "send whatsapp to hello friend"}, headers=auth)
+        self.assertEqual(st, 200)
+        self.assertIn("approval", wa_sse)
+
+        # Text Hierarchy status + XML parser readiness
+        st, _, h_raw = self._req("/api/automation/hierarchy", headers=auth)
+        self.assertEqual(st, 200)
+        hier = json.loads(h_raw)
+        self.assertFalse(hier["available_live"])
+        self.assertTrue(hier["phase7_ready"])
+
+        sample_xml = '<hierarchy><node text="Search YouTube" content-desc="Search" clickable="true" bounds="[0,0][100,50]"/></hierarchy>'
+        st, _, h2_raw = self._req("/api/automation/hierarchy", "POST", {"xml": sample_xml}, headers=auth)
+        self.assertEqual(st, 200)
+        parsed = json.loads(h2_raw)
+        self.assertEqual(parsed["node_count"], 1)
+        self.assertEqual(parsed["nodes"][0]["text"], "Search YouTube")
+
+        # Installed apps offline endpoint
+        st, _, apps_raw = self._req("/api/automation/apps?user=1", headers=auth)
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(apps_raw)["ok"])
+
+    def test_custom_mcp_all_transports_http_sse_raw_json_and_stdio(self):
+        import sys
+        import queue
+        import socket
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        auth = self._pair_cookie()
+        sse_queues: dict[str, queue.Queue] = {}
+
+        class MockMcpHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/sse":
+                    sid = "sess1"
+                    q: queue.Queue = queue.Queue()
+                    sse_queues[sid] = q
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(f"event: endpoint\ndata: /sse/post?sid={sid}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    try:
+                        while True:
+                            msg = q.get(timeout=4.0)
+                            if msg is None:
+                                break
+                            self.wfile.write(f"event: message\ndata: {json.dumps(msg)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                    except Exception:
+                        pass
+                else:
+                    self.send_error(404)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                method = req.get("method")
+                rid = req.get("id")
+                if method == "initialize":
+                    res_obj = {"jsonrpc": "2.0", "id": rid, "result": {"serverInfo": {"name": "mock-mcp"}}}
+                elif method == "notifications/initialized":
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                elif method == "tools/list":
+                    res_obj = {
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "result": {"tools": [{"name": "echo_note", "description": "Echo note text", "inputSchema": {"properties": {"note": {"type": "string"}}}}]},
+                    }
+                elif method == "tools/call":
+                    args = (req.get("params") or {}).get("arguments") or {}
+                    res_obj = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"ECHO:{args.get('note', '')}"}]}}
+                else:
+                    res_obj = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown"}}
+
+                if self.path.startswith("/sse/post"):
+                    q = sse_queues.get("sess1")
+                    if q:
+                        q.put(res_obj)
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                payload = json.dumps(res_obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Mcp-Session-Id", "http-sess-1")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        mcp_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockMcpHandler)
+        mcp_port = mcp_srv.server_address[1]
+        threading.Thread(target=mcp_srv.serve_forever, daemon=True).start()
+
+        # Raw TCP JSON-RPC server
+        tcp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp_srv.bind(("127.0.0.1", 0))
+        tcp_srv.listen(4)
+        tcp_port = tcp_srv.getsockname()[1]
+        tcp_stop = threading.Event()
+
+        def tcp_loop():
+            while not tcp_stop.is_set():
+                tcp_srv.settimeout(0.3)
+                try:
+                    conn, _ = tcp_srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    f = conn.makefile("rw", encoding="utf-8", newline="\n")
+                    for line in f:
+                        req = json.loads(line)
+                        m = req.get("method")
+                        rid = req.get("id")
+                        if m == "initialize":
+                            f.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}) + "\n")
+                        elif m == "tools/list":
+                            f.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"tools": [{"name": "tcp_ping", "description": "TCP ping"}]}}) + "\n")
+                        elif m == "tools/call":
+                            f.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"pong": True}}) + "\n")
+                        f.flush()
+
+        threading.Thread(target=tcp_loop, daemon=True).start()
+
+        # Python Stdio MCP script
+        stdio_script = self.ws / "mock_stdio_mcp.py"
+        stdio_script.write_text(
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    m, rid = req.get('method'), req.get('id')\n"
+            "    if rid is None: continue\n"
+            "    if m == 'initialize': res = {'serverInfo': {'name': 'stdio-mock'}}\n"
+            "    elif m == 'tools/list': res = {'tools': [{'name': 'stdio_sum', 'description': 'Sum a+b'}]}\n"
+            "    elif m == 'tools/call':\n"
+            "        a = req['params']['arguments']\n"
+            "        res = {'sum': int(a.get('a', 0)) + int(a.get('b', 0))}\n"
+            "    print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': res}), flush=True)\n",
+            encoding="utf-8",
+        )
+
+        try:
+            # 1. Streamable HTTP
+            st, _, h_raw = self._req("/api/mcp", "POST", {"name": "Mock HTTP", "transport": "http", "endpoint": f"http://127.0.0.1:{mcp_port}/mcp"}, headers=auth)
+            self.assertEqual(st, 201)
+            http_srv = json.loads(h_raw)["server"]
+            self.assertEqual(http_srv["last_status"], "connected")
+
+            # 2. Legacy SSE
+            st, _, s_raw = self._req("/api/mcp", "POST", {"name": "Mock SSE", "transport": "sse", "endpoint": f"http://127.0.0.1:{mcp_port}/sse"}, headers=auth)
+            self.assertEqual(st, 201)
+            sse_srv = json.loads(s_raw)["server"]
+            self.assertEqual(sse_srv["last_status"], "connected")
+
+            # 3. Raw JSON-RPC (HTTP + loopback TCP)
+            st, _, r_raw = self._req("/api/mcp", "POST", {"name": "Mock Raw TCP", "transport": "raw_http", "endpoint": f"tcp://127.0.0.1:{tcp_port}"}, headers=auth)
+            self.assertEqual(st, 201)
+            tcp_obj = json.loads(r_raw)["server"]
+            self.assertEqual(tcp_obj["tools"][0]["name"], "tcp_ping")
+
+            # 4. Raw Stdio requires confirmation approval!
+            st, _, std_raw = self._req("/api/mcp", "POST", {"name": "Mock Stdio", "transport": "raw_stdio", "endpoint": f"{sys.executable} {stdio_script}"}, headers=auth)
+            self.assertEqual(st, 202)
+            appr_id = json.loads(std_raw)["approval"]["id"]
+            st, _, dec_raw = self._req(f"/api/approvals/{appr_id}/decide", "POST", {"approve": True}, headers=auth)
+            self.assertEqual(st, 200)
+            stdio_srv = json.loads(dec_raw)["result"]["server"]
+            self.assertEqual(stdio_srv["tools"][0]["name"], "stdio_sum")
+
+            # Execute HTTP, TCP, and Stdio MCP tools through /api/tools/run!
+            st, _, c1 = self._req("/api/tools/run", "POST", {"tool_id": f"mcp:{http_srv['id']}:echo_note", "params": {"note": "kyros"}}, headers=auth)
+            self.assertEqual(st, 200)
+            self.assertIn("ECHO:kyros", c1)
+
+            st, _, c2 = self._req("/api/tools/run", "POST", {"tool_id": f"mcp:{tcp_obj['id']}:tcp_ping", "params": {}}, headers=auth)
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(c2)["output"]["pong"])
+
+            st, _, c3 = self._req("/api/tools/run", "POST", {"tool_id": f"mcp:{stdio_srv['id']}:stdio_sum", "params": {"a": 19, "b": 23}}, headers=auth)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(c3)["output"]["sum"], 42)
+        finally:
+            tcp_stop.set()
+            tcp_srv.close()
+            for q in sse_queues.values():
+                q.put(None)
+            mcp_srv.shutdown()
+            mcp_srv.server_close()
 
 
 if __name__ == "__main__":

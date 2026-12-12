@@ -1,0 +1,418 @@
+"""Offline Android device-control tools decorated with @needle.tool for Needle 3 + Termux:API."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+from typing import Any, Callable, Dict, List, Optional
+
+# Ensure Termux binaries are reachable from both native Termux and proot-distro Ubuntu
+_TERMUX_BIN_DIRS = (
+    "/data/data/ai.antigem/files/usr/bin",
+    "/data/user/0/ai.antigem/files/usr/bin",
+    "/data/data/com.termux/files/usr/bin",
+)
+
+
+def ensure_termux_path() -> str:
+    current = os.environ.get("PATH", "")
+    parts = [p for p in current.split(":") if p]
+    for d in reversed(_TERMUX_BIN_DIRS):
+        if os.path.isdir(d) and d not in parts:
+            parts.insert(0, d)
+    new_path = ":".join(parts)
+    os.environ["PATH"] = new_path
+    return new_path
+
+
+ensure_termux_path()
+
+try:
+    import needle as _needle_pkg  # type: ignore
+
+    needle_tool = _needle_pkg.tool
+except Exception:  # pragma: no cover - fallback when imported outside needle venv
+    def needle_tool(fn: Optional[Callable[..., Any]] = None, *, triggers: Optional[List[str]] = None) -> Callable[..., Any]:
+        def _wrap(target: Callable[..., Any]) -> Callable[..., Any]:
+            target._needle_tool = {
+                "name": target.__name__,
+                "description": (target.__doc__ or "").strip(),
+                "triggers": list(triggers or []),
+            }
+            return target
+
+        return _wrap(fn) if fn is not None else _wrap
+
+
+_APP_PACKAGE_HINTS: Dict[str, str] = {
+    "youtube": "com.google.android.youtube",
+    "yt": "com.google.android.youtube",
+    "whatsapp": "com.whatsapp",
+    "chrome": "com.android.chrome",
+    "browser": "com.android.chrome",
+    "telegram": "org.telegram.messenger",
+    "instagram": "com.instagram.android",
+    "spotify": "com.spotify.music",
+    "maps": "com.google.android.apps.maps",
+    "google maps": "com.google.android.apps.maps",
+    "gmail": "com.google.android.gm",
+    "camera": "com.android.camera",
+    "settings": "com.android.settings",
+    "calculator": "com.google.android.calculator",
+    "clock": "com.google.android.deskclock",
+    "play store": "com.android.vending",
+    "termux": "com.termux",
+    "antigem": "ai.antigem",
+    "files": "com.android.documentsui",
+    "phone": "com.google.android.dialer",
+    "dialer": "com.google.android.dialer",
+    "messages": "com.google.android.apps.messaging",
+    "contacts": "com.google.android.contacts",
+}
+
+
+def _resolve_bin(name: str) -> Optional[str]:
+    ensure_termux_path()
+    found = shutil.which(name)
+    if found:
+        return found
+    for d in _TERMUX_BIN_DIRS:
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _run_cmd(argv: List[str], timeout: float = 12.0, stdin_text: Optional[str] = None) -> Dict[str, Any]:
+    binary = _resolve_bin(argv[0]) or argv[0]
+    cmd = [binary] + argv[1:]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return {
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "stdout": (proc.stdout or "").strip(),
+            "stderr": (proc.stderr or "").strip(),
+            "command": " ".join(cmd),
+        }
+    except FileNotFoundError:
+        return {
+            "ok": False,
+            "returncode": 127,
+            "stdout": "",
+            "stderr": f"Binary not found: {argv[0]}",
+            "command": " ".join(cmd),
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "returncode": 124,
+            "stdout": "",
+            "stderr": f"Command timed out after {timeout}s",
+            "command": " ".join(cmd),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "returncode": 1,
+            "stdout": "",
+            "stderr": str(exc),
+            "command": " ".join(cmd),
+        }
+
+
+def _parse_json_output(res: Dict[str, Any]) -> Dict[str, Any]:
+    if not res.get("ok"):
+        return res
+    raw = res.get("stdout", "")
+    if not raw:
+        return {**res, "data": None}
+    try:
+        return {**res, "data": json.loads(raw)}
+    except json.JSONDecodeError:
+        return {**res, "data": raw}
+
+
+# ---------------------------------------------------------------------------
+# 1. Hardware & Sensors
+# ---------------------------------------------------------------------------
+
+@needle_tool(triggers=[r"\b(flashlight|torch)\b", r"\bturn\s+(on|off)\s+(the\s+)?(light|torch|flashlight)\b"])
+def toggle_flashlight(state: str = "on") -> Dict[str, Any]:
+    """Turn the Android device flashlight or torch on or off."""
+    norm = str(state or "").strip().lower()
+    val = "off" if norm in ("off", "false", "0", "disable", "disabled") else "on"
+    res = _run_cmd(["termux-torch", val], timeout=8.0)
+    return {"ok": res["ok"], "state": val, **res}
+
+
+@needle_tool(triggers=[r"\bbrightness\b", r"\bscreen\s+(dim|bright|brightness)\b"])
+def set_brightness(level_or_auto: str = "auto") -> Dict[str, Any]:
+    """Set screen brightness to a number from 0 to 255, or 'auto' for automatic brightness."""
+    raw = str(level_or_auto or "auto").strip().lower()
+    if raw in ("auto", "automatic"):
+        arg = "auto"
+    else:
+        digits = re.sub(r"[^0-9]", "", raw)
+        lvl = max(0, min(255, int(digits))) if digits else 128
+        arg = str(lvl)
+    res = _run_cmd(["termux-brightness", arg], timeout=8.0)
+    return {"ok": res["ok"], "brightness": arg, **res}
+
+
+@needle_tool(triggers=[r"\bvolume\b", r"\bmute\b", r"\blouder\b", r"\bquieter\b"])
+def set_volume(stream: str = "music", level: int = 8) -> Dict[str, Any]:
+    """Set Android audio volume for a stream (alarm, call, music, notification, ring, system) to a level."""
+    valid_streams = {"alarm", "call", "music", "notification", "ring", "system"}
+    st = str(stream or "music").strip().lower()
+    if st in ("media", "audio"):
+        st = "music"
+    if st not in valid_streams:
+        st = "music"
+    try:
+        lvl = max(0, min(15, int(level)))
+    except (TypeError, ValueError):
+        lvl = 8
+    res = _run_cmd(["termux-volume", st, str(lvl)], timeout=8.0)
+    return {"ok": res["ok"], "stream": st, "level": lvl, **res}
+
+
+@needle_tool(triggers=[r"\bvibrate\b", r"\bhaptic\b", r"\bbuzz\b"])
+def vibrate_phone(duration_ms: int = 400) -> Dict[str, Any]:
+    """Vibrate the phone for a given duration in milliseconds."""
+    try:
+        ms = max(50, min(10000, int(duration_ms)))
+    except (TypeError, ValueError):
+        ms = 400
+    res = _run_cmd(["termux-vibrate", "-d", str(ms)], timeout=8.0)
+    return {"ok": res["ok"], "duration_ms": ms, **res}
+
+
+@needle_tool(triggers=[r"\bbattery\b", r"\bcharging\b", r"\bpower\s+level\b"])
+def get_battery_status() -> Dict[str, Any]:
+    """Get current Android battery percentage, charging state, plugged status, and temperature."""
+    return _parse_json_output(_run_cmd(["termux-battery-status"], timeout=12.0))
+
+
+@needle_tool(triggers=[r"\bsensor(s)?\b", r"\baccelerometer\b", r"\bgyroscope\b", r"\bmagnetometer\b", r"\blight\s+sensor\b"])
+def read_sensors(sensor_names: str = "accelerometer") -> Dict[str, Any]:
+    """Read one or more comma-separated Android hardware sensors (e.g. accelerometer, light, gyroscope)."""
+    names = str(sensor_names or "accelerometer").strip()
+    return _parse_json_output(_run_cmd(["termux-sensor", "-s", names, "-n", "1"], timeout=10.0))
+
+
+@needle_tool(triggers=[r"\btake\s+(a\s+)?photo\b", r"\bcamera\b", r"\bpicture\b", r"\bsnap\b"])
+def take_photo(camera_id: int = 0, output_path: str = "/sdcard/Download/kyros_photo.jpg") -> Dict[str, Any]:
+    """Take a photo using Termux camera API and save it to output_path."""
+    try:
+        cid = max(0, int(camera_id))
+    except (TypeError, ValueError):
+        cid = 0
+    out = str(output_path or "/sdcard/Download/kyros_photo.jpg").strip()
+    res = _run_cmd(["termux-camera-photo", "-c", str(cid), out], timeout=15.0)
+    return {"ok": res["ok"], "camera_id": cid, "output_path": out, **res}
+
+
+# ---------------------------------------------------------------------------
+# 2. Comms & System
+# ---------------------------------------------------------------------------
+
+@needle_tool(triggers=[r"\brecent\s+sms\b", r"\bread\s+(my\s+)?(sms|texts|messages)\b", r"\blast\s+\d*\s*(sms|messages)\b"])
+def get_recent_sms(limit: int = 5) -> Dict[str, Any]:
+    """Read recent incoming SMS text messages up to the requested limit."""
+    try:
+        lim = max(1, min(50, int(limit)))
+    except (TypeError, ValueError):
+        lim = 5
+    return _parse_json_output(_run_cmd(["termux-sms-list", "-l", str(lim)], timeout=10.0))
+
+
+@needle_tool(triggers=[r"\bsend\s+(an?\s+)?sms\b", r"\btext\s+\+?\d+\b", r"\bsend\s+text\s+message\b"])
+def send_sms(phone_number: str, message: str) -> Dict[str, Any]:
+    """Send an SMS text message to a phone number."""
+    num = str(phone_number or "").strip()
+    msg = str(message or "").strip()
+    if not num or not msg:
+        return {"ok": False, "error": "phone_number and message are required"}
+    res = _run_cmd(["termux-sms-send", "-n", num, msg], timeout=12.0)
+    return {"ok": res["ok"], "phone_number": num, **res}
+
+
+@needle_tool(triggers=[r"\bcall\s+\+?\d+\b", r"\bmake\s+(a\s+)?(phone\s+)?call\b", r"\bdial\b"])
+def make_phone_call(phone_number: str) -> Dict[str, Any]:
+    """Initiate a phone call to the specified phone number."""
+    num = str(phone_number or "").strip()
+    if not num:
+        return {"ok": False, "error": "phone_number is required"}
+    res = _run_cmd(["termux-telephony-call", num], timeout=10.0)
+    return {"ok": res["ok"], "phone_number": num, **res}
+
+
+@needle_tool(triggers=[r"\bcontact(s)?\b", r"\bfind\s+number\b", r"\bphonebook\b"])
+def search_contacts(query: str = "") -> Dict[str, Any]:
+    """Search Android contacts by name or phone number."""
+    res = _parse_json_output(_run_cmd(["termux-contact-list"], timeout=10.0))
+    if not res.get("ok"):
+        return res
+    contacts = res.get("data")
+    q = str(query or "").strip().lower()
+    if isinstance(contacts, list) and q:
+        filtered = [
+            c for c in contacts
+            if isinstance(c, dict) and (
+                q in str(c.get("name", "")).lower() or q in str(c.get("number", "")).lower()
+            )
+        ]
+        res["data"] = filtered[:25]
+        res["total_matches"] = len(filtered)
+    elif isinstance(contacts, list):
+        res["data"] = contacts[:25]
+        res["total_matches"] = len(contacts)
+    return res
+
+
+@needle_tool(triggers=[r"\bgps\b", r"\blocation\b", r"\bwhere\s+am\s+i\b", r"\bcoordinates\b"])
+def get_gps_location() -> Dict[str, Any]:
+    """Get current GPS latitude, longitude, altitude, and accuracy."""
+    return _parse_json_output(_run_cmd(["termux-location"], timeout=15.0))
+
+
+@needle_tool(triggers=[r"\bspeak\b", r"\bsay\s+out\s+loud\b", r"\btts\b", r"\bread\s+aloud\b"])
+def speak_tts(text: str) -> Dict[str, Any]:
+    """Speak text aloud using Android Text-to-Speech (termux-tts-speak)."""
+    msg = str(text or "").strip()
+    if not msg:
+        return {"ok": False, "error": "text is required"}
+    res = _run_cmd(["termux-tts-speak", msg], timeout=20.0)
+    return {"ok": res["ok"], "text": msg, **res}
+
+
+@needle_tool(triggers=[r"\bclipboard\b", r"\bcopy\b", r"\bpaste\b"])
+def get_set_clipboard(action: str = "get", text: str = "") -> Dict[str, Any]:
+    """Read ('get') or write ('set') the Android clipboard text."""
+    act = str(action or "get").strip().lower()
+    if act == "set":
+        res = _run_cmd(["termux-clipboard-set"], timeout=8.0, stdin_text=str(text or ""))
+        return {"ok": res["ok"], "action": "set", "text": text, **res}
+    res = _run_cmd(["termux-clipboard-get"], timeout=8.0)
+    return {"ok": res["ok"], "action": "get", "text": res.get("stdout", ""), **res}
+
+
+@needle_tool(triggers=[r"\bnotification\b", r"\bnotify\b", r"\balert\b"])
+def send_notification(title: str = "KYROS", content: str = "") -> Dict[str, Any]:
+    """Display an Android notification with a title and message content."""
+    t = str(title or "KYROS").strip()
+    c = str(content or "").strip()
+    res = _run_cmd(["termux-notification", "-t", t, "-c", c], timeout=8.0)
+    return {"ok": res["ok"], "title": t, "content": c, **res}
+
+
+# ---------------------------------------------------------------------------
+# 3. App & UI Bridge
+# ---------------------------------------------------------------------------
+
+def _resolve_package_name(package_or_app_name: str) -> Optional[str]:
+    raw = str(package_or_app_name or "").strip()
+    if not raw:
+        return None
+    if "." in raw and " " not in raw:
+        return raw
+    low = raw.lower()
+    if low in _APP_PACKAGE_HINTS:
+        return _APP_PACKAGE_HINTS[low]
+    # Offline package scan via Android cmd package
+    pkg_res = _run_cmd(["cmd", "package", "list", "packages"], timeout=8.0)
+    if pkg_res.get("ok"):
+        needle_tok = re.sub(r"[^a-z0-9]", "", low)
+        for line in pkg_res.get("stdout", "").splitlines():
+            pkg = line.replace("package:", "").strip()
+            if needle_tok and needle_tok in pkg.lower():
+                return pkg
+    return None
+
+
+@needle_tool(triggers=[r"\bopen\s+[a-z0-9_.\s-]+\b", r"\blaunch\s+[a-z0-9_.\s-]+\b", r"\bstart\s+app\b"])
+def open_android_app(package_or_app_name: str) -> Dict[str, Any]:
+    """Open an installed Android app by name or package ID using am start intents."""
+    pkg = _resolve_package_name(package_or_app_name)
+    if not pkg:
+        return {"ok": False, "error": f"Could not resolve app package for '{package_or_app_name}'"}
+
+    # Resolve launcher component offline first
+    comp = None
+    res_act = _run_cmd(
+        ["cmd", "package", "resolve-activity", "--brief", "--user", "0", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", pkg],
+        timeout=6.0,
+    )
+    if res_act.get("ok"):
+        for line in reversed(res_act.get("stdout", "").splitlines()):
+            line = line.strip()
+            if "/" in line and not line.startswith("priority="):
+                comp = line
+                break
+
+    am_bin = "termux-am" if _resolve_bin("termux-am") else "am"
+    if comp:
+        argv = [am_bin, "start", "--user", "0", "-n", comp]
+    else:
+        argv = [am_bin, "start", "--user", "0", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", pkg]
+
+    res = _run_cmd(argv, timeout=8.0)
+    combined = f"{res.get('stdout', '')}\n{res.get('stderr', '')}".lower()
+    bal_blocked = "background activity" in combined or "not allowed to start" in combined
+    return {
+        "ok": bool(res.get("ok")) and not bal_blocked,
+        "package": pkg,
+        "component": comp,
+        "background_launch_blocked": bal_blocked,
+        **res,
+    }
+
+
+@needle_tool(triggers=[r"\b(tap|click|swipe|scroll|press)\b.*\b(screen|button|on-screen|ui)\b", r"\baccessibility\b"])
+def forward_to_accessibility_service(instruction: str) -> Dict[str, Any]:
+    """Forward complex on-screen UI taps, swipes, or text-hierarchy actions to the Kyros Android APK AccessibilityService."""
+    clean = str(instruction or "").strip()
+    return {
+        "ok": False,
+        "bridge": "kyros_apk_accessibility_service",
+        "queued": False,
+        "instruction": clean,
+        "reason": (
+            "On-screen UI taps/swipes require the Kyros Android APK AccessibilityService (Phase 7). "
+            "In standalone Termux, Android blocks cross-app UI injection."
+        ),
+    }
+
+
+ALL_DEVICE_TOOLS = [
+    toggle_flashlight,
+    set_brightness,
+    set_volume,
+    vibrate_phone,
+    get_battery_status,
+    read_sensors,
+    take_photo,
+    get_recent_sms,
+    send_sms,
+    make_phone_call,
+    search_contacts,
+    get_gps_location,
+    speak_tts,
+    get_set_clipboard,
+    send_notification,
+    open_android_app,
+    forward_to_accessibility_service,
+]
+
+TOOL_MAP: Dict[str, Callable[..., Any]] = {fn.__name__: fn for fn in ALL_DEVICE_TOOLS}

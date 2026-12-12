@@ -1,15 +1,26 @@
-"""Fresh KYROS V1 Agent & Tool Registry + safe deterministic intent routing."""
+"""Fresh KYROS V1 Agent & Tool Registry + safe deterministic Needle 3 / Artemis / MCP routing."""
 
 from __future__ import annotations
 
 import json
 import re
+import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .automation import (
+    artemis_execute_in_app_query,
+    artemis_open_app,
+    artemis_torch,
+    build_in_app_intent_plan,
+    get_text_hierarchy_status,
+    list_installed_packages,
+    needle3_route_command,
+)
 from .config import SecretStore
 from .database import KyrosDatabase
-from .gemini_client import stream_gemini_chat
+from .mcp_client import mcp_call_tool
+from .providers import has_any_ready_provider
 from .termux_bridge import (
     execute_allowlisted_command,
     get_device_telemetry,
@@ -18,6 +29,7 @@ from .termux_bridge import (
     run_termux_api,
     termux_api_requires_approval,
 )
+from .web_search import run_web_search
 
 BLOCKED_SHELL_RE = re.compile(
     r"(\brm\s+-rf\b|\bsudo\b|\bsu\b|\bmkfs\b|\bdd\s+if=|\bchmod\s+777\b|"
@@ -27,22 +39,108 @@ BLOCKED_SHELL_RE = re.compile(
 )
 
 
-def get_tools_catalog(secrets: SecretStore) -> List[Dict[str, Any]]:
-    """Return every tool with real availability grounded in current Termux/API state."""
-    has_gemini = bool(secrets.get_key("gemini_api_key"))
+def get_tools_catalog(secrets: SecretStore, db: Optional[KyrosDatabase] = None) -> List[Dict[str, Any]]:
+    """Return every built-in, Needle 3, Artemis, Termux, Web Search, and connected MCP tool with real availability."""
     tapi = probe_termux_api()
-    return [
+    has_am_or_pkg = bool(shutil.which("cmd") or shutil.which("pm"))
+    ai_ready = has_any_ready_provider(db, secrets) if db else bool(secrets.get_key("gemini_api_key"))
+
+    tools: List[Dict[str, Any]] = [
         {
             "id": "device_telemetry",
             "name": "Device Telemetry",
             "category": "Termux System",
-            "agent_ids": ["maya", "termux"],
+            "agent_ids": ["maya", "termux", "needle3"],
             "risk": "low",
             "requires_approval": False,
             "available": True,
             "status_text": "Available",
             "description": "Read live RAM, internal storage, device model, Android version, and battery.",
             "params_hint": {},
+        },
+        {
+            "id": "web_search",
+            "name": "Web Search",
+            "category": "Web Research",
+            "agent_ids": ["research", "maya"],
+            "risk": "low",
+            "requires_approval": False,
+            "available": True,
+            "status_text": "Available (Online)",
+            "description": "Search the web via DuckDuckGo/Wikipedia or configured SearXNG/Brave/Tavily/Serper.",
+            "params_hint": {"query": "CBSE Class 10 2026-27 sample paper updates"},
+        },
+        {
+            "id": "artemis_open_app",
+            "name": "Artemis Open App (Offline)",
+            "category": "Artemis Offline",
+            "agent_ids": ["artemis", "needle3"],
+            "risk": "low",
+            "requires_approval": False,
+            "available": has_am_or_pkg,
+            "status_text": "Offline Ready" if has_am_or_pkg else "Android am/cmd unavailable",
+            "description": "Launch any installed Android app offline via non-privileged ActivityManager.",
+            "params_hint": {"app": "Settings"},
+        },
+        {
+            "id": "artemis_in_app_query",
+            "name": "Artemis In-App Query (Offline)",
+            "category": "Artemis Offline",
+            "agent_ids": ["artemis", "needle3"],
+            "risk": "low",
+            "requires_approval": False,
+            "available": bool(shutil.which("am") or tapi["open_url"]["installed"]),
+            "status_text": "Offline Ready" if (shutil.which("am") or tapi["open_url"]["installed"]) else "Intent dispatcher unavailable",
+            "description": "Open deep-link searches inside YouTube, Maps, Spotify, Chrome, or Settings panels offline.",
+            "params_hint": {"app": "YouTube", "query": "CBSE Class 10 Physics"},
+        },
+        {
+            "id": "artemis_installed_apps",
+            "name": "Artemis Installed Apps",
+            "category": "Artemis Offline",
+            "agent_ids": ["artemis", "needle3"],
+            "risk": "low",
+            "requires_approval": False,
+            "available": has_am_or_pkg,
+            "status_text": "Offline Ready" if has_am_or_pkg else "Package manager unavailable",
+            "description": "List installed Android package identifiers offline without root or ADB.",
+            "params_hint": {"user_only": True, "filter": ""},
+        },
+        {
+            "id": "artemis_text_hierarchy",
+            "name": "Text Hierarchy Status",
+            "category": "Artemis Offline",
+            "agent_ids": ["artemis", "needle3"],
+            "risk": "low",
+            "requires_approval": False,
+            "available": True,
+            "status_text": "Awaits Phase 7 APK",
+            "description": "Inspect Text Hierarchy availability, Phase 7 Accessibility contract, and Termux notifications.",
+            "params_hint": {},
+        },
+        {
+            "id": "artemis_notifications",
+            "name": "Active Notifications",
+            "category": "Termux:API",
+            "agent_ids": ["artemis", "termux"],
+            "risk": "low",
+            "requires_approval": False,
+            "available": tapi["notification_list"]["installed"],
+            "status_text": "Binary ready" if tapi["notification_list"]["installed"] else "Install termux-api",
+            "description": "Read active notification titles & text via Termux:API.",
+            "params_hint": {},
+        },
+        {
+            "id": "artemis_torch",
+            "name": "Flashlight (Torch)",
+            "category": "Artemis Offline",
+            "agent_ids": ["artemis", "termux"],
+            "risk": "low",
+            "requires_approval": False,
+            "available": tapi["torch"]["installed"],
+            "status_text": "Binary ready" if tapi["torch"]["installed"] else "Install termux-api",
+            "description": "Turn device flashlight on or off offline via Termux:API.",
+            "params_hint": {"enabled": True},
         },
         {
             "id": "termux_battery",
@@ -89,7 +187,7 @@ def get_tools_catalog(secrets: SecretStore) -> List[Dict[str, Any]]:
             "requires_approval": False,
             "available": tapi["tts_speak"]["installed"],
             "status_text": "Binary ready" if tapi["tts_speak"]["installed"] else "Install termux-api",
-            "description": "Speak text aloud on phone via termux-tts-speak.",
+            "description": "Speak text aloud offline via termux-tts-speak.",
             "params_hint": {"text": "KYROS systems online in Termux."},
         },
         {
@@ -132,25 +230,13 @@ def get_tools_catalog(secrets: SecretStore) -> List[Dict[str, Any]]:
             "id": "study_summary",
             "name": "Study Progress Snapshot",
             "category": "Study Command Center",
-            "agent_ids": ["study", "maya"],
+            "agent_ids": ["study", "maya", "needle3"],
             "risk": "low",
             "requires_approval": False,
             "available": True,
             "status_text": "Available",
             "description": "Summarize chapters mastered, open tasks, due revisions, and test scores.",
             "params_hint": {},
-        },
-        {
-            "id": "gemini_research",
-            "name": "Gemini Web Research",
-            "category": "AI Research",
-            "agent_ids": ["research", "maya"],
-            "risk": "low",
-            "requires_approval": False,
-            "available": has_gemini,
-            "status_text": "Ready" if has_gemini else "Gemini API key missing",
-            "description": "Run a grounded Gemini Google Search query returning verified source links.",
-            "params_hint": {"query": "CBSE Class 10 2026-27 exam pattern updates"},
         },
         {
             "id": "run_tests",
@@ -178,11 +264,44 @@ def get_tools_catalog(secrets: SecretStore) -> List[Dict[str, Any]]:
         },
     ]
 
+    # Attach synced tools from custom MCP servers
+    if db is not None:
+        for srv in db.list_mcp_servers():
+            if not srv.get("enabled"):
+                continue
+            for mt in srv.get("tools") or []:
+                mname = str(mt.get("name") or "")
+                if not mname:
+                    continue
+                schema_props = ((mt.get("inputSchema") or {}).get("properties") or {})
+                sample_params = {k: "" for k in list(schema_props.keys())[:6]}
+                tools.append({
+                    "id": f"mcp:{srv['id']}:{mname}",
+                    "name": f"{mname}",
+                    "category": f"MCP · {srv['name']}",
+                    "agent_ids": ["maya", "mcp"],
+                    "risk": "medium",
+                    "requires_approval": False,
+                    "available": srv.get("last_status") == "connected",
+                    "status_text": f"MCP ({srv['transport']})",
+                    "description": mt.get("description") or f"Custom tool from MCP server '{srv['name']}'.",
+                    "params_hint": sample_params,
+                    "mcp_server_id": srv["id"],
+                    "mcp_tool_name": mname,
+                    "input_schema": mt.get("inputSchema") or {},
+                })
 
-def get_agents_catalog(secrets: SecretStore) -> List[Dict[str, Any]]:
-    """Return fresh KYROS V1 agents with truthful live availability and assigned tools."""
-    has_gemini = bool(secrets.get_key("gemini_api_key"))
-    tools = get_tools_catalog(secrets)
+    # Keep AI ready reference non-unused for clean linting
+    _ = ai_ready
+    return tools
+
+
+def get_agents_catalog(secrets: SecretStore, db: Optional[KyrosDatabase] = None) -> List[Dict[str, Any]]:
+    """Return fresh KYROS V1 agents (MAYA, RESEARCH, NEEDLE 3, ARTEMIS, STUDY, TERMUX, MCP)."""
+    ai_ready = has_any_ready_provider(db, secrets) if db else bool(secrets.get_key("gemini_api_key"))
+    tools = get_tools_catalog(secrets, db=db)
+    mcp_servers = db.list_mcp_servers() if db else []
+    mcp_ready = any(s.get("enabled") and s.get("last_status") == "connected" for s in mcp_servers)
 
     def tools_for(agent_id: str) -> List[Dict[str, Any]]:
         return [t for t in tools if agent_id in t["agent_ids"]]
@@ -193,20 +312,40 @@ def get_agents_catalog(secrets: SecretStore) -> List[Dict[str, Any]]:
             "badge": "M",
             "name": "MAYA",
             "role": "Everyday Companion",
-            "description": "Conversational assistant powered by Gemini streaming, conversation memory, and safe read-only helpers.",
-            "available": has_gemini,
-            "status_text": "Ready" if has_gemini else "Needs Gemini API Key",
+            "description": "Multi-provider streaming assistant supporting Gemini, OpenAI, Claude, Groq, OpenRouter, Ollama & custom APIs.",
+            "available": ai_ready,
+            "status_text": "Ready" if ai_ready else "Configure Provider / API Key",
             "tools": tools_for("maya"),
         },
         {
             "id": "research",
             "badge": "R",
             "name": "RESEARCH",
-            "role": "Gemini Web Grounding",
-            "description": "Uses Gemini Google Search grounding to gather verifiable sources and separate facts from synthesis.",
-            "available": has_gemini,
-            "status_text": "Ready" if has_gemini else "Needs Gemini API Key",
+            "role": "Web Search & Grounding",
+            "description": "Combines Gemini Google Search grounding and DuckDuckGo/Wikipedia/SearXNG/Brave search with verified links.",
+            "available": ai_ready,
+            "status_text": "Ready" if ai_ready else "Configure AI Provider",
             "tools": tools_for("research"),
+        },
+        {
+            "id": "needle3",
+            "badge": "N3",
+            "name": "NEEDLE 3",
+            "role": "Offline Intent & Plans",
+            "description": "Fast zero-network precision router turning spoken or typed instructions into app launches & Termux tasks.",
+            "available": True,
+            "status_text": "Offline Ready",
+            "tools": tools_for("needle3"),
+        },
+        {
+            "id": "artemis",
+            "badge": "A",
+            "name": "ARTEMIS",
+            "role": "Offline App & UI Ops",
+            "description": "Opens installed apps offline, runs in-app deep-link queries, and tracks Phase 7 Accessibility Text Hierarchy.",
+            "available": True,
+            "status_text": "Offline Ready",
+            "tools": tools_for("artemis"),
         },
         {
             "id": "study",
@@ -228,6 +367,16 @@ def get_agents_catalog(secrets: SecretStore) -> List[Dict[str, Any]]:
             "status_text": "Ready (Local Termux)",
             "tools": tools_for("termux"),
         },
+        {
+            "id": "mcp",
+            "badge": "MC",
+            "name": "MCP HUB",
+            "role": "Custom MCP Tools",
+            "description": "Connects external tools over HTTP, SSE, and Raw JSON-RPC / Stdio MCP servers.",
+            "available": mcp_ready,
+            "status_text": f"{len(tools_for('mcp'))} synced tool(s)" if mcp_ready else "Add server in More -> MCP",
+            "tools": tools_for("mcp"),
+        },
     ]
 
 
@@ -248,6 +397,87 @@ def invoke_tool(
         overview = db.get_study_overview(str(settings.get("study_class") or "10"))
         return {"ok": True, "tool": tool_id, "output": {"stats": overview["stats"], "due_revisions": overview["due_revisions"][:10]}}
 
+    if tool_id == "web_search":
+        settings = db.get_all_settings()
+        query = str(params.get("query") or "").strip()
+        res = run_web_search(
+            query=query,
+            search_provider=str(settings.get("search_provider") or "auto"),
+            search_base_url=str(settings.get("search_base_url") or ""),
+            search_api_key=secrets.get_key("search_api_key"),
+            max_results=int(params.get("max_results") or 6),
+        )
+        return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "")}
+
+    # --- Artemis Offline Automation ---
+    if tool_id == "artemis_installed_apps":
+        res = list_installed_packages(user_only=bool(params.get("user_only", False)), filter_query=str(params.get("filter") or ""))
+        return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "")}
+
+    if tool_id == "artemis_open_app":
+        app = str(params.get("app") or params.get("package") or "").strip()
+        if not app:
+            return {"ok": False, "tool": tool_id, "error": "App name or package is required."}
+        res = artemis_open_app(app)
+        db.log_audit("artemis", "open_app", app, "ok" if res.get("ok") else "error", res.get("stderr", "") or res.get("error", ""))
+        return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "") or res.get("stderr", "")}
+
+    if tool_id == "artemis_in_app_query":
+        app = str(params.get("app") or "").strip()
+        query = str(params.get("query") or "").strip()
+        if not app or not query:
+            return {"ok": False, "tool": tool_id, "error": "Both `app` and `query` are required."}
+        plan = build_in_app_intent_plan(app, query)
+        if not plan.get("ok"):
+            return {"ok": False, "tool": tool_id, "error": plan.get("error", "Invalid query plan.")}
+        if plan.get("requires_approval") and not approval_id:
+            appr = db.create_approval(
+                "artemis_in_app_query",
+                f"Open external message draft in {plan['app']}",
+                f"Launches {plan['app']} with prefilled message/recipient URI ({plan['uri']}).",
+                {"tool_id": tool_id, "action": "artemis_in_app_query", "params": {"app": app, "query": query}},
+            )
+            return {"ok": False, "requires_approval": True, "approval": appr}
+        if approval_id and not db.consume_approval(approval_id, approve=True):
+            return {"ok": False, "tool": tool_id, "error": "Invalid or expired approval token."}
+        res = artemis_execute_in_app_query(app, query)
+        db.log_audit("artemis", "in_app_query", f"{app}:{query[:60]}", "ok" if res.get("ok") else "error", res.get("stderr", ""))
+        return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "") or res.get("stderr", "")}
+
+    if tool_id == "artemis_text_hierarchy":
+        sample_xml = str(params.get("xml") or "")
+        return {"ok": True, "tool": tool_id, "output": get_text_hierarchy_status(sample_xml)}
+
+    if tool_id == "artemis_notifications":
+        res = run_termux_api("notification_list", {})
+        parsed = res.get("stdout", "")
+        try:
+            if res.get("ok") and parsed.strip():
+                parsed = json.loads(parsed)
+        except ValueError:
+            pass
+        return {"ok": bool(res.get("ok")), "tool": tool_id, "output": parsed if res.get("ok") else res, "error": res.get("stderr", "")}
+
+    if tool_id == "artemis_torch":
+        enabled = bool(params.get("enabled", True))
+        res = artemis_torch(enabled)
+        return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "") or res.get("stderr", "")}
+
+    # --- Custom MCP Server Tool ---
+    if tool_id.startswith("mcp:"):
+        parts = tool_id.split(":", 2)
+        if len(parts) != 3:
+            return {"ok": False, "tool": tool_id, "error": "Malformed MCP tool identifier."}
+        _, srv_id, mcp_tool_name = parts
+        srv = db.get_mcp_server(srv_id)
+        if not srv:
+            return {"ok": False, "tool": tool_id, "error": "MCP server not found."}
+        token = secrets.get_mcp_token(srv_id)
+        res = mcp_call_tool(srv, mcp_tool_name, params, token=token)
+        db.log_audit("mcp", mcp_tool_name, srv["name"], "ok" if res.get("ok") else "error", res.get("error", ""))
+        return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res.get("result") if res.get("ok") else res, "error": res.get("error", "")}
+
+    # --- Termux:API actions ---
     if tool_id in ("termux_battery", "termux_notify", "termux_clipboard_get", "termux_tts", "termux_info", "termux_toast", "termux_clipboard_set", "termux_brightness", "termux_volume"):
         action_map = {
             "termux_battery": "battery",
@@ -266,14 +496,13 @@ def invoke_tool(
             summary, consequence = needs_appr
             appr = db.create_approval("termux_api", summary, consequence, {"action": api_action, "params": params})
             return {"ok": False, "requires_approval": True, "approval": appr}
-        if approval_id:
-            consumed = db.consume_approval(approval_id, approve=True)
-            if not consumed:
-                return {"ok": False, "error": "Invalid or expired approval token."}
+        if approval_id and not db.consume_approval(approval_id, approve=True):
+            return {"ok": False, "error": "Invalid or expired approval token."}
         res = run_termux_api(api_action, params)
         db.log_audit("termux_api", api_action, str(params)[:120], "ok" if res.get("ok") else "error", res.get("stderr", ""))
         return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("stderr") if not res.get("ok") else ""}
 
+    # --- Allowlisted Workspace / Git actions ---
     cmd_map = {
         "workspace_ls": "ls_dir",
         "git_status": "git_status",
@@ -304,33 +533,18 @@ def invoke_tool(
             )
             return {"ok": False, "requires_approval": True, "approval": appr}
 
-        if approval_id:
-            consumed = db.consume_approval(approval_id, approve=True)
-            if not consumed:
-                return {"ok": False, "tool": tool_id, "error": "Invalid or expired approval token."}
+        if approval_id and not db.consume_approval(approval_id, approve=True):
+            return {"ok": False, "tool": tool_id, "error": "Invalid or expired approval token."}
 
         res = execute_allowlisted_command(cmd_action, params, roots)
         db.log_audit("command", cmd_action, plan["resolved_path"], "ok" if res.get("ok") else "error", res.get("stderr", ""))
         return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("stderr") if not res.get("ok") else ""}
 
-    if tool_id == "gemini_research":
-        query = str(params.get("query") or "").strip()
-        if not query:
-            return {"ok": False, "tool": tool_id, "error": "Research query is required."}
-        key = secrets.get_key("gemini_api_key")
-        final_ev: Dict[str, Any] = {}
-        for ev in stream_gemini_chat(key, "gemini-2.5-flash", [{"role": "user", "content": query}], research=True):
-            if ev["type"] == "error":
-                return {"ok": False, "tool": tool_id, "error": ev["error"]}
-            if ev["type"] == "done":
-                final_ev = ev
-        return {"ok": True, "tool": tool_id, "output": final_ev}
-
     return {"ok": False, "tool": tool_id, "error": f"Unknown tool: {tool_id}"}
 
 
 def classify_chat_command(raw_text: str) -> Optional[Dict[str, Any]]:
-    """Intercept explicit Termux / destructive / local study commands deterministically."""
+    """Intercept explicit Termux, Needle 3 / Artemis offline automation, or dangerous commands."""
     text = raw_text.strip()
     lower = text.lower()
 
@@ -355,8 +569,11 @@ def classify_chat_command(raw_text: str) -> Optional[Dict[str, Any]]:
     if re.match(r"^(?:ls|list\s+files|workspace\s+files)$", lower):
         return {"type": "tool", "tool_id": "workspace_ls", "params": {"path": "."}}
 
-    if re.match(r"^(?:study\s+(?:progress|summary|status)|how\s+is\s+my\s+study)$", lower):
+    if re.match(r"^(?:study\s+(?:progress|summary|status|tasks|chapters|data|database)|how\s+is\s+my\s+study|what\s+should\s+i\s+study|due\s+revisions)$", lower):
         return {"type": "tool", "tool_id": "study_summary", "params": {}}
+
+    if re.match(r"^(?:text\s+hierarchy|hierarchy\s+status|inspect\s+screen)$", lower):
+        return {"type": "tool", "tool_id": "artemis_text_hierarchy", "params": {}}
 
     m_del = re.match(r"^(?:delete|remove)\s+(?:file\s+)?([^\s]+)$", text, re.IGNORECASE)
     if m_del:
@@ -368,5 +585,10 @@ def classify_chat_command(raw_text: str) -> Optional[Dict[str, Any]]:
 
     if re.match(r"^(?:/tests|run\s+tests)$", lower):
         return {"type": "tool", "tool_id": "run_tests", "params": {"path": "."}}
+
+    # Route offline Needle 3 / Artemis automation commands deterministically
+    n3 = needle3_route_command(text)
+    if n3:
+        return {"type": "tool", "tool_id": n3["tool_id"], "params": n3["params"], "engine": "needle3"}
 
     return None

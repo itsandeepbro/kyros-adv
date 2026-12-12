@@ -6,12 +6,15 @@ import argparse
 import hmac
 import json
 import mimetypes
+import os
 import re
 import secrets
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from datetime import datetime
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +27,11 @@ from .agents_tools import (
     get_tools_catalog,
     invoke_tool,
 )
+from .automation import (
+    artemis_execute_in_app_query,
+    get_text_hierarchy_status,
+    list_installed_packages,
+)
 from .config import (
     RuntimeConfig,
     SecretStore,
@@ -31,12 +39,14 @@ from .config import (
     load_or_create_bridge_token,
     parse_workspace_roots,
     redact_secrets,
+    validate_endpoint_url,
 )
 from .database import KyrosDatabase
-from .gemini_client import (
-    list_available_models,
-    stream_gemini_chat,
-    stream_openai_compat_chat,
+from .mcp_client import mcp_sync_tools, validate_stdio_command
+from .providers import (
+    fetch_provider_models,
+    list_all_models_with_status,
+    stream_provider_chat,
 )
 from .study_importer import (
     ensure_default_study_seed,
@@ -44,12 +54,18 @@ from .study_importer import (
     inspect_external_sqlite,
 )
 from .termux_bridge import (
+    _read_meminfo,
+    _read_storage,
     execute_allowlisted_command,
     get_device_telemetry,
+    get_tts_engines,
     inspect_command_plan,
     probe_termux_api,
     run_termux_api,
+    run_termux_speech_to_text,
+    run_termux_tts_speak,
 )
+from .web_search import run_web_search
 
 APP_VERSION = "1.0.0-termux"
 SESSION_TTL_SECONDS = 12 * 3600
@@ -399,15 +415,26 @@ class KyrosHandler(BaseHTTPRequestHandler):
                 return
 
         if path == "/api/secrets/status" and method == "GET":
-            self._json({"ok": True, "secrets": self.secret_store.public_status()})
+            extra = [f"provider:{p['id']}" for p in db.list_providers()] + [f"mcp:{s['id']}" for s in db.list_mcp_servers()]
+            self._json({"ok": True, "secrets": self.secret_store.public_status(extra)})
             return
 
         if path == "/api/secrets" and method in ("PUT", "POST"):
-            for key_name in ("gemini_api_key", "openai_api_key"):
-                if key_name in body:
-                    self.secret_store.set_key(key_name, str(body.get(key_name) or ""))
-            db.log_audit("security", "update_secrets", "secrets.json", "ok", "API keys updated")
-            self._json({"ok": True, "secrets": self.secret_store.public_status()})
+            updated_any = False
+            for k, v in body.items():
+                if self.secret_store.is_allowed_key(str(k)):
+                    self.secret_store.set_key(str(k), str(v or ""))
+                    updated_any = True
+            if body.get("provider_id") and "api_key" in body:
+                self.secret_store.set_provider_key(str(body["provider_id"]), str(body.get("api_key") or ""))
+                updated_any = True
+            if body.get("mcp_id") and "token" in body:
+                self.secret_store.set_mcp_token(str(body["mcp_id"]), str(body.get("token") or ""))
+                updated_any = True
+            if updated_any:
+                db.log_audit("security", "update_secrets", "secrets.json", "ok", "API keys updated")
+            extra = [f"provider:{p['id']}" for p in db.list_providers()] + [f"mcp:{s['id']}" for s in db.list_mcp_servers()]
+            self._json({"ok": True, "secrets": self.secret_store.public_status(extra)})
             return
 
         if path == "/api/backup" and method == "GET":
@@ -486,7 +513,7 @@ class KyrosHandler(BaseHTTPRequestHandler):
                     title=str(body.get("title") or "New conversation"),
                     project_id=body.get("project_id") or None,
                     agent_id=str(body.get("agent_id") or settings.get("active_agent") or "maya"),
-                    model_id=str(body.get("model_id") or settings.get("active_model") or "gemini-2.5-flash"),
+                    model_id=str(body.get("model_id") or settings.get("active_model") or "gemini-4-hydrogen"),
                     pinned=bool(body.get("pinned")),
                 )
                 self._json({"ok": True, "conversation": conv}, status=201)
@@ -537,9 +564,347 @@ class KyrosHandler(BaseHTTPRequestHandler):
             self._handle_chat_stream(body)
             return
 
+        # ---- Providers & Custom Providers + Model Fetching ----
+        if path == "/api/providers":
+            if method == "GET":
+                from .providers import provider_readiness
+                provs = []
+                for p in db.list_providers():
+                    ready, status_txt = provider_readiness(p, self.secret_store)
+                    st_key = self.secret_store.status_for(f"provider:{p['id']}")
+                    provs.append({
+                        **p,
+                        "ready": ready,
+                        "status_text": status_txt,
+                        "key_configured": st_key["configured"],
+                        "key_hint": st_key["hint"],
+                        "models": db.list_provider_models(p["id"]),
+                    })
+                self._json({"ok": True, "providers": provs})
+                return
+            if method == "POST":
+                name = str(body.get("name") or "").strip()
+                kind = str(body.get("kind") or "openai_compat").strip()
+                raw_url = str(body.get("base_url") or "").strip()
+                if not name or not raw_url:
+                    self._error(400, "Provider name and base_url are required.")
+                    return
+                if kind not in ("gemini", "openai_compat", "anthropic"):
+                    self._error(400, "Provider kind must be gemini, openai_compat, or anthropic.")
+                    return
+                try:
+                    clean_url = validate_endpoint_url(raw_url)
+                except ValueError as exc:
+                    self._error(400, str(exc))
+                    return
+                created = db.create_provider(
+                    name=name,
+                    kind=kind,
+                    base_url=clean_url,
+                    models_path=str(body.get("models_path") or "/models"),
+                    auth_header=str(body.get("auth_header") or ("x-goog-api-key" if kind == "gemini" else "x-api-key" if kind == "anthropic" else "Authorization")),
+                    auth_prefix=str(body["auth_prefix"]) if "auth_prefix" in body else ("" if kind in ("gemini", "anthropic") else "Bearer "),
+                    initial_model=str(body.get("initial_model") or ""),
+                )
+                api_key = str(body.get("api_key") or "").strip()
+                if api_key:
+                    self.secret_store.set_provider_key(created["id"], api_key)
+                db.log_audit("providers", "create", created["name"], "ok")
+                self._json({"ok": True, "provider": created}, status=201)
+                return
+
+        m_prov_fetch = re.fullmatch(r"/api/providers/([^/]+)/fetch-models", path)
+        if m_prov_fetch and method == "POST":
+            pid = urllib.parse.unquote(m_prov_fetch.group(1))
+            prov = db.get_provider(pid)
+            if not prov:
+                self._error(404, "Provider not found.")
+                return
+            key = self.secret_store.get_provider_key(pid)
+            res = fetch_provider_models(prov, key)
+            models = db.save_fetched_models(pid, res.get("models") or [], error="" if res.get("ok") else res.get("error", "Fetch failed"))
+            db.log_audit("providers", "fetch_models", pid, "ok" if res.get("ok") else "error", res.get("error", f"{len(res.get('models') or [])} models"))
+            self._json({
+                "ok": bool(res.get("ok")),
+                "provider_id": pid,
+                "fetched_count": len(res.get("models") or []),
+                "models": models,
+                "error": res.get("error", ""),
+            }, status=200 if res.get("ok") else 400)
+            return
+
+        m_prov = re.fullmatch(r"/api/providers/([^/]+)", path)
+        if m_prov:
+            pid = urllib.parse.unquote(m_prov.group(1))
+            if method == "PATCH":
+                patch = dict(body)
+                if "base_url" in patch and str(patch["base_url"] or "").strip():
+                    try:
+                        patch["base_url"] = validate_endpoint_url(str(patch["base_url"]))
+                    except ValueError as exc:
+                        self._error(400, str(exc))
+                        return
+                upd = db.update_provider(pid, patch)
+                if not upd:
+                    self._error(404, "Provider not found.")
+                    return
+                if "api_key" in patch:
+                    self.secret_store.set_provider_key(pid, str(patch.get("api_key") or ""))
+                self._json({"ok": True, "provider": upd})
+                return
+            if method == "DELETE":
+                prov = db.get_provider(pid)
+                if not prov:
+                    self._error(404, "Provider not found.")
+                    return
+                if prov["is_builtin"]:
+                    self._error(400, "Built-in providers cannot be deleted (you can clear keys or disable them).")
+                    return
+                approval_id = str(body.get("approval_id") or "")
+                if not approval_id:
+                    appr = db.create_approval(
+                        "delete_provider",
+                        f"Delete custom provider '{prov['name']}'",
+                        f"Removes custom provider endpoint {prov['base_url']} and its cached models.",
+                        {"provider_id": pid},
+                    )
+                    self._json({"ok": False, "requires_approval": True, "approval": appr}, status=202)
+                    return
+                if not db.consume_approval(approval_id, approve=True):
+                    self._error(400, "Invalid or expired approval.")
+                    return
+                db.delete_provider(pid)
+                self.secret_store.set_provider_key(pid, "")
+                db.log_audit("providers", "delete", prov["name"], "ok")
+                self._json({"ok": True})
+                return
+
+        # ---- Web Search, Voice (Offline Termux guard), & Automation ----
+        if path == "/api/search" and method == "POST":
+            settings = db.get_all_settings()
+            q = str(body.get("query") or "").strip()
+            res = run_web_search(
+                query=q,
+                search_provider=str(body.get("search_provider") or settings.get("search_provider") or "auto"),
+                search_base_url=str(settings.get("search_base_url") or ""),
+                search_api_key=self.secret_store.get_key("search_api_key"),
+            )
+            self._json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/voice/status" and method == "GET":
+            tapi = probe_termux_api()
+            eng = get_tts_engines()
+            settings = db.get_all_settings()
+            self._json({
+                "ok": True,
+                "voice_engine_mode": settings.get("voice_engine_mode", "auto"),
+                "tts_engine": settings.get("tts_engine", ""),
+                "termux_stt_available": tapi["speech_to_text"]["installed"],
+                "termux_tts_available": tapi["tts_speak"]["installed"],
+                "tts_engines": eng.get("engines") or [],
+            })
+            return
+
+        if path == "/api/voice/stt" and method == "POST":
+            settings = db.get_all_settings()
+            mode = str(settings.get("voice_engine_mode") or "auto")
+            client_online = bool(body.get("client_online", True))
+            if mode == "browser_only":
+                self._error(409, "Browser-only voice mode is active.")
+                return
+            if mode == "auto" and client_online:
+                self._error(409, "Online mode active: Termux speech-to-text is used only when offline (or set Voice Mode to Force Termux in Settings).")
+                return
+            res = run_termux_speech_to_text(timeout=float(body.get("timeout") or 15.0))
+            db.log_audit("voice", "termux_stt", "offline" if not client_online else "forced", "ok" if res.get("ok") else "error")
+            self._json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/voice/tts" and method == "POST":
+            settings = db.get_all_settings()
+            mode = str(settings.get("voice_engine_mode") or "auto")
+            client_online = bool(body.get("client_online", True))
+            if mode == "browser_only":
+                self._error(409, "Browser-only voice mode is active.")
+                return
+            if mode == "auto" and client_online:
+                self._error(409, "Online mode active: Termux TTS is used only when offline (or set Voice Mode to Force Termux in Settings).")
+                return
+            res = run_termux_tts_speak(
+                text=str(body.get("text") or ""),
+                engine=str(body.get("engine") or settings.get("tts_engine") or ""),
+                pitch=body.get("pitch"),
+                rate=body.get("rate"),
+            )
+            self._json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/automation/apps" and method == "GET":
+            user_only = (query.get("user") or [""])[0] == "1"
+            q = (query.get("q") or [""])[0]
+            self._json(list_installed_packages(user_only=user_only, filter_query=q))
+            return
+
+        if path == "/api/automation/hierarchy":
+            if method == "GET":
+                self._json(get_text_hierarchy_status())
+                return
+            if method == "POST":
+                self._json(get_text_hierarchy_status(str(body.get("xml") or "")))
+                return
+
+        if path == "/api/device-action" and method == "POST":
+            prompt = str(body.get("prompt") or "").strip()
+            if not prompt:
+                self._error(400, "prompt is required.")
+                return
+            res = _call_needle_router(
+                prompt=prompt,
+                execute=bool(body.get("execute", True)),
+                confidence_threshold=float(body.get("confidence_threshold", 0.45)),
+                auto_fallback=bool(body.get("auto_fallback", False)),
+                protected_tools=body.get("protected_tools") if isinstance(body.get("protected_tools"), list) else None,
+            )
+            if res is None:
+                self._error(503, "Needle 3 router microservice (127.0.0.1:8085) is not running.")
+                return
+            self._json(res, status=200 if res.get("ok") else 400)
+            return
+
+        # ---- Custom MCP Servers ----
+        if path == "/api/mcp":
+            if method == "GET":
+                out = []
+                for s in db.list_mcp_servers():
+                    st = self.secret_store.status_for(f"mcp:{s['id']}")
+                    out.append({**s, "token_configured": st["configured"], "token_hint": st["hint"]})
+                self._json({"ok": True, "servers": out})
+                return
+            if method == "POST":
+                name = str(body.get("name") or "").strip()
+                transport = str(body.get("transport") or "http").strip()
+                endpoint = str(body.get("endpoint") or "").strip()
+                if not name or not endpoint:
+                    self._error(400, "Server name and endpoint/command are required.")
+                    return
+                if transport not in ("http", "sse", "raw_http", "raw_stdio"):
+                    self._error(400, "Transport must be http, sse, raw_http, or raw_stdio.")
+                    return
+                if transport == "raw_stdio":
+                    try:
+                        argv = validate_stdio_command(endpoint)
+                    except (PermissionError, ValueError) as exc:
+                        self._error(403 if isinstance(exc, PermissionError) else 400, str(exc))
+                        return
+                    approval_id = str(body.get("approval_id") or "")
+                    if not approval_id:
+                        appr = db.create_approval(
+                            "create_mcp_stdio",
+                            f"Connect local Stdio MCP server '{name}'",
+                            f"Registers local command `{ ' '.join(argv) }` as an MCP server (shell=False).",
+                            {
+                                "name": name,
+                                "transport": "raw_stdio",
+                                "endpoint": endpoint,
+                                "token": str(body.get("token") or ""),
+                            },
+                        )
+                        self._json({"ok": False, "requires_approval": True, "approval": appr}, status=202)
+                        return
+                    if not db.consume_approval(approval_id, approve=True):
+                        self._error(400, "Invalid or expired approval token.")
+                        return
+                else:
+                    try:
+                        endpoint = validate_endpoint_url(endpoint, allow_tcp_loopback=(transport == "raw_http"))
+                    except ValueError as exc:
+                        self._error(400, str(exc))
+                        return
+
+                srv = db.create_mcp_server(name=name, transport=transport, endpoint=endpoint, approved=True)
+                token = str(body.get("token") or "").strip()
+                if token:
+                    self.secret_store.set_mcp_token(srv["id"], token)
+                sync_res = mcp_sync_tools(srv, token=token)
+                srv = db.update_mcp_server(srv["id"], {
+                    "last_status": "connected" if sync_res.get("ok") else "error",
+                    "last_error": sync_res.get("error", ""),
+                    "tools": sync_res.get("tools") or [],
+                }) or srv
+                db.log_audit("mcp", "create", name, "ok" if sync_res.get("ok") else "warn", sync_res.get("error", f"{len(srv['tools'])} tools"))
+                self._json({"ok": True, "server": srv, "sync": sync_res}, status=201)
+                return
+
+        m_mcp_sync = re.fullmatch(r"/api/mcp/([^/]+)/sync", path)
+        if m_mcp_sync and method == "POST":
+            sid = urllib.parse.unquote(m_mcp_sync.group(1))
+            srv = db.get_mcp_server(sid)
+            if not srv:
+                self._error(404, "MCP server not found.")
+                return
+            token = self.secret_store.get_mcp_token(sid)
+            sync_res = mcp_sync_tools(srv, token=token)
+            upd = db.update_mcp_server(sid, {
+                "last_status": "connected" if sync_res.get("ok") else "error",
+                "last_error": sync_res.get("error", ""),
+                "tools": sync_res.get("tools") or ([] if not sync_res.get("ok") else srv["tools"]),
+            })
+            db.log_audit("mcp", "sync", srv["name"], "ok" if sync_res.get("ok") else "error", sync_res.get("error", ""))
+            self._json({"ok": bool(sync_res.get("ok")), "server": upd, "error": sync_res.get("error", "")}, status=200 if sync_res.get("ok") else 400)
+            return
+
+        m_mcp = re.fullmatch(r"/api/mcp/([^/]+)", path)
+        if m_mcp:
+            sid = urllib.parse.unquote(m_mcp.group(1))
+            if method == "PATCH":
+                patch = dict(body)
+                cur = db.get_mcp_server(sid)
+                if not cur:
+                    self._error(404, "MCP server not found.")
+                    return
+                if "endpoint" in patch and str(patch["endpoint"] or "").strip():
+                    tr = str(patch.get("transport") or cur["transport"])
+                    try:
+                        if tr == "raw_stdio":
+                            validate_stdio_command(str(patch["endpoint"]))
+                        else:
+                            patch["endpoint"] = validate_endpoint_url(str(patch["endpoint"]), allow_tcp_loopback=(tr == "raw_http"))
+                    except (PermissionError, ValueError) as exc:
+                        self._error(400, str(exc))
+                        return
+                upd = db.update_mcp_server(sid, patch)
+                if "token" in patch:
+                    self.secret_store.set_mcp_token(sid, str(patch.get("token") or ""))
+                self._json({"ok": True, "server": upd})
+                return
+            if method == "DELETE":
+                srv = db.get_mcp_server(sid)
+                if not srv:
+                    self._error(404, "MCP server not found.")
+                    return
+                approval_id = str(body.get("approval_id") or "")
+                if not approval_id:
+                    appr = db.create_approval(
+                        "delete_mcp_server",
+                        f"Remove MCP server '{srv['name']}'",
+                        f"Disconnects {srv['transport']} MCP server and removes its synced tools.",
+                        {"server_id": sid},
+                    )
+                    self._json({"ok": False, "requires_approval": True, "approval": appr}, status=202)
+                    return
+                if not db.consume_approval(approval_id, approve=True):
+                    self._error(400, "Invalid or expired approval.")
+                    return
+                db.delete_mcp_server(sid)
+                self.secret_store.set_mcp_token(sid, "")
+                db.log_audit("mcp", "delete", srv["name"], "ok")
+                self._json({"ok": True})
+                return
+
         # ---- Agents, Models, Tools, Approvals, Termux ----
         if path == "/api/agents" and method == "GET":
-            self._json({"ok": True, "agents": get_agents_catalog(self.secret_store)})
+            self._json({"ok": True, "agents": get_agents_catalog(self.secret_store, db=db)})
             return
 
         if path == "/api/models" and method == "GET":
@@ -548,14 +913,12 @@ class KyrosHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "active_model": settings.get("active_model"),
                 "active_provider": settings.get("active_provider"),
-                "models": list_available_models(
-                    self.secret_store, str(settings.get("openai_base_url") or self.cfg.default_openai_base_url)
-                ),
+                "models": list_all_models_with_status(db, self.secret_store),
             })
             return
 
         if path == "/api/tools" and method == "GET":
-            self._json({"ok": True, "tools": get_tools_catalog(self.secret_store)})
+            self._json({"ok": True, "tools": get_tools_catalog(self.secret_store, db=db)})
             return
 
         if path == "/api/tools/run" and method == "POST":
@@ -748,9 +1111,57 @@ class KyrosHandler(BaseHTTPRequestHandler):
             ok = self.db.delete_project(str(payload.get("project_id") or ""))
             self.db.log_audit("projects", "delete_project", str(payload.get("project_id") or ""), "ok" if ok else "error")
             return {"ok": ok, "deleted": ok}
+        if action == "delete_provider":
+            pid = str(payload.get("provider_id") or "")
+            ok = self.db.delete_provider(pid)
+            if ok:
+                self.secret_store.set_provider_key(pid, "")
+            self.db.log_audit("providers", "delete", pid, "ok" if ok else "error")
+            return {"ok": ok, "deleted": ok}
+        if action == "delete_mcp_server":
+            sid = str(payload.get("server_id") or "")
+            ok = self.db.delete_mcp_server(sid)
+            if ok:
+                self.secret_store.set_mcp_token(sid, "")
+            self.db.log_audit("mcp", "delete", sid, "ok" if ok else "error")
+            return {"ok": ok, "deleted": ok}
+        if action == "create_mcp_stdio":
+            srv = self.db.create_mcp_server(
+                name=str(payload.get("name") or "Stdio MCP"),
+                transport="raw_stdio",
+                endpoint=str(payload.get("endpoint") or ""),
+                approved=True,
+            )
+            tok = str(payload.get("token") or "").strip()
+            if tok:
+                self.secret_store.set_mcp_token(srv["id"], tok)
+            sync_res = mcp_sync_tools(srv, token=tok)
+            srv = self.db.update_mcp_server(srv["id"], {
+                "last_status": "connected" if sync_res.get("ok") else "error",
+                "last_error": sync_res.get("error", ""),
+                "tools": sync_res.get("tools") or [],
+            }) or srv
+            self.db.log_audit("mcp", "create_stdio", srv["name"], "ok" if sync_res.get("ok") else "warn", sync_res.get("error", ""))
+            return {"ok": True, "server": srv, "sync": sync_res}
+        if action == "artemis_in_app_query":
+            p = payload.get("params") or {}
+            res = artemis_execute_in_app_query(str(p.get("app") or ""), str(p.get("query") or ""))
+            self.db.log_audit("artemis", "in_app_query_approved", str(p.get("app") or ""), "ok" if res.get("ok") else "error")
+            return res
         if action == "termux_api":
             res = run_termux_api(str(payload.get("action") or ""), payload.get("params") or {})
             self.db.log_audit("termux_api", str(payload.get("action") or ""), "approved", "ok" if res.get("ok") else "error")
+            return res
+        if action == "needle_device_action":
+            res = _call_needle_router(
+                prompt=str(payload.get("prompt") or ""),
+                execute=True,
+                confidence_threshold=float(payload.get("confidence_threshold", 0.45)),
+                protected_tools=None,
+            )
+            if res is None:
+                return {"ok": False, "error": "Needle 3 router microservice (127.0.0.1:8085) is offline."}
+            self.db.log_audit("needle3", "device_action_approved", str(payload.get("prompt") or "")[:64], "ok" if res.get("ok") else "error")
             return res
         cmd_action = str(payload.get("action") or action)
         res = execute_allowlisted_command(cmd_action, payload.get("params") or {}, self.roots)
@@ -780,11 +1191,15 @@ class KyrosHandler(BaseHTTPRequestHandler):
         settings = self.db.get_all_settings()
         conv_id = str(body.get("conversation_id") or "").strip()
         agent_id = str(body.get("agent_id") or settings.get("active_agent") or "maya")
-        model_id = str(body.get("model_id") or settings.get("active_model") or "gemini-2.5-flash")
+        model_id = str(body.get("model_id") or settings.get("active_model") or "gemini-4-hydrogen")
         provider = str(body.get("provider") or settings.get("active_provider") or "gemini")
-        research_mode = bool(body.get("research")) or agent_id == "research" or message.lower().startswith("/research ")
-        if message.lower().startswith("/research "):
+        lower_msg = message.lower()
+        is_research_cmd = lower_msg.startswith("/research ") or lower_msg.startswith("/search ")
+        research_mode = bool(body.get("research")) or agent_id == "research" or is_research_cmd
+        if lower_msg.startswith("/research "):
             message = message[10:].strip()
+        elif lower_msg.startswith("/search "):
+            message = message[8:].strip()
 
         if not conv_id or not self.db.get_conversation(conv_id):
             created = self.db.create_conversation(
@@ -830,60 +1245,175 @@ class KyrosHandler(BaseHTTPRequestHandler):
             self._sse_emit("done", {"conversation_id": conv_id, "text": summary_text, "model": f"tool:{cmd['tool_id']}", "sources": []})
             return
 
-        # 2. Build context-aware system prompt
+        # 1b. Confidence-gated Needle 3 offline device-control routing (127.0.0.1:8085)
+        if not research_mode and not is_research_cmd:
+            needle_res = _call_needle_router(
+                prompt=message,
+                execute=True,
+                confidence_threshold=0.45,
+                protected_tools=["send_sms", "make_phone_call"],
+            )
+            if needle_res and needle_res.get("ok") and needle_res.get("routed") == "needle":
+                if needle_res.get("requires_approval"):
+                    blocked = ", ".join(needle_res.get("blocked_tools") or ["device_action"])
+                    appr = self.db.create_approval(
+                        "needle_device_action",
+                        f"Execute Needle 3 action ({blocked})",
+                        f"Runs external communication tool(s): {blocked} for prompt: {message[:120]}",
+                        {"prompt": message, "confidence_threshold": 0.45},
+                    )
+                    note = f"Approval required before executing `{appr['action']}`: {appr['consequence']}"
+                    self.db.add_message(conv_id, "assistant", note, model_used="approval-gate", meta={"approval_id": appr["id"]})
+                    self._sse_emit("approval", {"conversation_id": conv_id, "approval": appr, "message": note})
+                    self._sse_emit("done", {"conversation_id": conv_id, "text": note, "model": "approval-gate", "sources": []})
+                    return
+                summary_text = _format_needle_reply(needle_res)
+                self.db.add_message(conv_id, "assistant", summary_text, model_used="needle3:device-action", meta={"needle_result": needle_res})
+                self._sse_emit("tool", {"tool": "needle3", "result": needle_res})
+                self._sse_emit("delta", {"text": summary_text})
+                self._sse_emit("done", {"conversation_id": conv_id, "text": summary_text, "model": "needle3:device-action", "sources": []})
+                return
+
+        # 2. Build context-aware system prompt (for both offline LFM2.5-230M and cloud models)
+        persona = str(settings.get("system_prompt") or "").strip() or (
+            "You are KYROS (Kairos), an offline-capable J.A.R.V.I.S.-style personal AI assistant "
+            "created by Mr. Sandeep Kumar. Be calm, concise, loyal, and context-aware."
+        )
+        now_local = datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
+        ram = _read_meminfo()
+        st_disk = _read_storage(self.roots[0] if self.roots else None)
+        ram_avail_gb = f"{ram['available_bytes'] / (1024**3):.2f}GB" if ram.get("available_bytes") else "?"
+        ram_tot_gb = f"{ram['total_bytes'] / (1024**3):.2f}GB" if ram.get("total_bytes") else "?"
+        disk_avail_gb = f"{st_disk['available_bytes'] / (1024**3):.1f}GB" if st_disk.get("available_bytes") else "?"
+
         sys_parts = [
-            "You are KYROS, a calm, accurate, Termux-native personal AI assistant.",
-            "Be concise and truthful. Never fabricate device data, file contents, or web sources.",
+            persona,
+            f"Current local time: {now_local}. Termux/Android device RAM free: {ram_avail_gb}/{ram_tot_gb}, storage free: {disk_avail_gb}.",
+            "You have access to Termux & Needle/Artemis tools (`open <app>`, `search <query> on <app>`, `device info`, `battery`, `study progress`, `text hierarchy`, `git status`, `ls`, `read file <path>`). Never fabricate device data, file contents, or web sources.",
         ]
         if conv.get("project_name"):
             sys_parts.append(f"Active project: {conv['project_name']}.")
             if conv.get("project_workspace"):
                 sys_parts.append(f"Project workspace: {conv['project_workspace']}.")
-        if agent_id == "study":
+
+        try:
             overview = self.db.get_study_overview(str(settings.get("study_class") or "10"))
             st = overview["stats"]
-            open_titles = [t["title"] for t in overview["tasks"] if not t["done"]][:5]
+            subj_names = [s["name"] for s in (overview.get("subjects") or [])][:6]
+            open_titles = [t["title"] for t in (overview.get("tasks") or []) if not t.get("done")][:4]
             sys_parts.append(
-                f"Study context (Class {overview['class_level']}): "
-                f"{st['completed_chapters']}/{st['total_chapters']} chapters completed, "
+                f"Study DB (Class {overview['class_level']}): "
+                f"subjects=[{', '.join(subj_names)}], "
+                f"{st['completed_chapters']}/{st['total_chapters']} chapters done, "
                 f"{st['due_revisions']} due revisions, {st['open_tasks']} open tasks"
-                + (f" ({', '.join(open_titles)})" if open_titles else ".")
+                + (f" ({', '.join(open_titles)})." if open_titles else ".")
             )
+        except Exception:
+            pass
         if research_mode:
-            sys_parts.append("Research mode is active: ground factual claims in Google Search results and clearly distinguish verified facts from analysis.")
+            sys_parts.append("Research mode is active: ground factual claims in search results and clearly distinguish verified facts from analysis.")
 
         turn_messages = history + [{"role": "user", "content": message}]
         system_instruction = " ".join(sys_parts)
 
-        if provider == "openai" and not research_mode:
-            base_url = str(settings.get("openai_base_url") or self.cfg.default_openai_base_url)
-            oai_key = self.secret_store.get_key("openai_api_key")
-            stream = stream_openai_compat_chat(base_url, oai_key, model_id, turn_messages, system_instruction)
-        else:
-            gem_key = self.secret_store.get_key("gemini_api_key")
-            gem_model = model_id if model_id.startswith("gemini") else "gemini-2.5-flash"
-            stream = stream_gemini_chat(gem_key, gem_model, turn_messages, system_instruction, research=research_mode)
+        prov_obj = self.db.get_provider(provider) or self.db.get_provider("gemini")
+        prov_id = str(prov_obj["id"])
+        prov_key = self.secret_store.get_provider_key(prov_id)
 
-        for ev in stream:
-            etype = ev.get("type")
-            if etype == "delta":
-                self._sse_emit("delta", {"text": ev["text"]})
-            elif etype == "sources":
-                self._sse_emit("sources", ev)
-            elif etype == "error":
-                err_msg = str(ev["error"])
-                self.db.add_message(conv_id, "assistant", err_msg, model_used="error", meta={"error": True})
-                self._sse_emit("error", {"conversation_id": conv_id, "error": err_msg})
-                return
-            elif etype == "done":
-                meta_out = {
-                    "sources": ev.get("sources") or [],
-                    "queries": ev.get("queries") or [],
-                    "research_status": ev.get("research_status") or "none",
-                }
-                self.db.add_message(conv_id, "assistant", ev["text"], model_used=ev.get("model") or model_id, meta=meta_out)
-                self._sse_emit("done", {"conversation_id": conv_id, **ev})
-                return
+        def _consume_provider_stream(target_prov: Dict[str, Any], target_key: str, target_model: str) -> Tuple[bool, Optional[str]]:
+            stream = stream_provider_chat(
+                provider=target_prov,
+                api_key=target_key,
+                model=target_model,
+                messages=turn_messages,
+                system_instruction=system_instruction,
+                research=research_mode,
+                search_provider=str(settings.get("search_provider") or "auto"),
+                search_base_url=str(settings.get("search_base_url") or ""),
+                search_api_key=self.secret_store.get_key("search_api_key"),
+            )
+            emitted_any = False
+            for ev in stream:
+                etype = ev.get("type")
+                if etype == "delta":
+                    emitted_any = True
+                    self._sse_emit("delta", {"text": ev["text"]})
+                elif etype == "sources":
+                    self._sse_emit("sources", ev)
+                elif etype == "error":
+                    return emitted_any, str(ev["error"])
+                elif etype == "done":
+                    meta_out = {
+                        "sources": ev.get("sources") or [],
+                        "queries": ev.get("queries") or [],
+                        "research_status": ev.get("research_status") or "none",
+                    }
+                    self.db.add_message(conv_id, "assistant", ev["text"], model_used=ev.get("model") or target_model, meta=meta_out)
+                    self._sse_emit("done", {"conversation_id": conv_id, **ev})
+                    return True, None
+            return emitted_any, None
+
+        done_ok, err_msg = _consume_provider_stream(prov_obj, prov_key, model_id)
+        if err_msg and not done_ok and prov_id != "local-lfm":
+            lfm_prov = self.db.get_provider("local-lfm")
+            if lfm_prov:
+                lfm_done, lfm_err = _consume_provider_stream(lfm_prov, "", "LFM2.5-230M-Q4_K_M.gguf")
+                if lfm_done and not lfm_err:
+                    return
+        if err_msg:
+            self.db.add_message(conv_id, "assistant", err_msg, model_used="error", meta={"error": True})
+            self._sse_emit("error", {"conversation_id": conv_id, "error": err_msg})
+            return
+
+
+def _call_needle_router(
+    prompt: str,
+    execute: bool = True,
+    confidence_threshold: float = 0.45,
+    auto_fallback: bool = False,
+    protected_tools: Optional[List[str]] = None,
+    timeout: float = 12.0,
+) -> Optional[Dict[str, Any]]:
+    base = os.environ.get("KYROS_NEEDLE_ROUTER_URL", "http://127.0.0.1:8085/device-action")
+    payload: Dict[str, Any] = {
+        "prompt": prompt,
+        "execute": execute,
+        "confidence_threshold": confidence_threshold,
+        "auto_fallback": auto_fallback,
+    }
+    if protected_tools is not None:
+        payload["protected_tools"] = protected_tools
+    req = urllib.request.Request(
+        base,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None
+
+
+def _format_needle_reply(needle_res: Dict[str, Any]) -> str:
+    conf = needle_res.get("confidence")
+    conf_str = f" (confidence {conf:.2f})" if isinstance(conf, (int, float)) else ""
+    lines = [f"Needle 3 offline device action{conf_str}:"]
+    for item in needle_res.get("results") or []:
+        tname = item.get("tool") or "tool"
+        out = item.get("output") if isinstance(item.get("output"), dict) else item
+        ok = out.get("ok", True)
+        if not ok:
+            lines.append(f"- `{tname}` failed: {out.get('stderr') or out.get('error') or out.get('reason') or 'error'}")
+        elif "data" in out and out["data"] is not None:
+            lines.append(f"- `{tname}`: {json.dumps(out['data'], ensure_ascii=False)}")
+        elif out.get("stdout"):
+            lines.append(f"- `{tname}`: {out['stdout']}")
+        else:
+            summary = {k: v for k, v in out.items() if k not in ("ok", "returncode", "stdout", "stderr", "command")}
+            lines.append(f"- `{tname}`: {json.dumps(summary or {'ok': True}, ensure_ascii=False)}")
+    return "\n".join(lines)
 
 
 def _format_tool_reply(tool_id: str, tool_res: Dict[str, Any]) -> str:
@@ -905,6 +1435,21 @@ def _format_tool_reply(tool_id: str, tool_res: Dict[str, Any]) -> str:
             f"- Storage ({st.get('mount')}): {gb(st.get('available_bytes'))} free / {gb(st.get('total_bytes'))} total ({st.get('percent_used')}% used)\n"
             f"- Battery: {bat_str}"
         )
+    if tool_id == "artemis_open_app" and isinstance(out, dict):
+        return f"Artemis launched {out.get('app') or out.get('package')} ({out.get('package')}) offline."
+    if tool_id == "artemis_in_app_query" and isinstance(out, dict):
+        return f"Artemis opened {out.get('app')} with in-app query ({out.get('uri') or out.get('intent_action')})."
+    if tool_id == "artemis_installed_apps" and isinstance(out, dict):
+        pkgs = out.get("packages") or []
+        return f"Found {len(pkgs)} installed packages offline:\n" + "\n".join(pkgs[:25]) + ("\n..." if len(pkgs) > 25 else "")
+    if tool_id == "artemis_text_hierarchy" and isinstance(out, dict):
+        return (
+            f"Text Hierarchy status: {'Live' if out.get('available_live') else 'Unavailable in plain Termux (awaits Phase 7 APK AccessibilityService)'}.\n"
+            f"Reason: {out.get('reason', '')}\n"
+            f"Notifications snapshot: {(out.get('notification_text') or {}).get('status', 'n/a')}"
+        )
+    if tool_id == "artemis_torch" and isinstance(out, dict):
+        return f"Flashlight turned {'on' if out.get('enabled') else 'off'} offline."
     if isinstance(out, dict) and "stdout" in out:
         code = out.get("exit_code")
         stdout = (out.get("stdout") or "").strip() or "(no stdout)"

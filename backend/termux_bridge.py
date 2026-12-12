@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import time
@@ -202,13 +203,68 @@ TERMUX_API_BINARIES = {
     "battery": "termux-battery-status",
     "info": "termux-info",
     "notify": "termux-notification",
+    "notification_list": "termux-notification-list",
     "toast": "termux-toast",
     "clipboard_get": "termux-clipboard-get",
     "clipboard_set": "termux-clipboard-set",
     "tts_speak": "termux-tts-speak",
+    "tts_engines": "termux-tts-engines",
+    "speech_to_text": "termux-speech-to-text",
+    "torch": "termux-torch",
+    "open_url": "termux-open-url",
     "brightness": "termux-brightness",
     "volume": "termux-volume",
 }
+
+
+def get_tts_engines() -> Dict[str, Any]:
+    """Query offline/installed Android TTS engines via termux-tts-engines."""
+    exe = shutil.which("termux-tts-engines")
+    if not exe:
+        return {"ok": False, "engines": [], "error": "termux-tts-engines is not installed in PATH."}
+    res = _run_argv([exe], timeout=3.0)
+    if not res["ok"]:
+        return {"ok": False, "engines": [], "error": res.get("stderr") or "Failed querying TTS engines."}
+    try:
+        raw = json.loads(res["stdout"]) if res["stdout"].strip() else []
+        return {"ok": True, "engines": raw if isinstance(raw, list) else []}
+    except ValueError:
+        return {"ok": False, "engines": [], "error": "Invalid JSON from termux-tts-engines."}
+
+
+def run_termux_speech_to_text(timeout: float = 15.0) -> Dict[str, Any]:
+    """Invoke Android Termux SpeechRecognizer (`termux-speech-to-text`) for offline voice capture."""
+    exe = shutil.which("termux-speech-to-text")
+    if not exe:
+        return {"ok": False, "text": "", "error": "termux-speech-to-text is not installed in PATH."}
+    res = _run_argv([exe], timeout=timeout)
+    if not res["ok"]:
+        err = "Speech recognition timed out or cancelled." if res.get("timed_out") else (res.get("stderr") or "Speech recognition failed.")
+        return {"ok": False, "text": "", "error": err}
+    recognized = (res.get("stdout") or "").strip()
+    if not recognized:
+        return {"ok": False, "text": "", "error": "No speech captured."}
+    return {"ok": True, "text": recognized, "source": "termux-speech-to-text"}
+
+
+def run_termux_tts_speak(text: str, engine: str = "", pitch: Optional[float] = None, rate: Optional[float] = None) -> Dict[str, Any]:
+    """Speak text aloud via offline Android Termux:API (`termux-tts-speak`)."""
+    clean = (text or "").strip()[:800]
+    if not clean:
+        return {"ok": False, "error": "Text is required for TTS."}
+    exe = shutil.which("termux-tts-speak")
+    if not exe:
+        return {"ok": False, "error": "termux-tts-speak is not installed in PATH."}
+    argv = [exe]
+    if engine and re.match(r"^[A-Za-z0-9_.]+$", engine.strip()):
+        argv.extend(["-e", engine.strip()])
+    if pitch is not None:
+        argv.extend(["-p", str(max(0.5, min(2.0, float(pitch))))])
+    if rate is not None:
+        argv.extend(["-r", str(max(0.5, min(2.0, float(rate))))])
+    argv.append(clean)
+    res = _run_argv(argv, timeout=20.0)
+    return {"ok": res["ok"], "source": "termux-tts-speak", "stderr": res.get("stderr", ""), "exit_code": res["exit_code"]}
 
 
 def probe_termux_api() -> Dict[str, Dict[str, Any]]:
