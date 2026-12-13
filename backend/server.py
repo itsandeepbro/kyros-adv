@@ -1360,11 +1360,11 @@ class KyrosHandler(BaseHTTPRequestHandler):
             pass
         try:
             yt_ov = yt_list_stats(self.db.db_path, youtube_api_key=self.secret_store.get_key("youtube_api_key"))
-            chs = [f"{c['name']}({c['handle']})" if c.get("handle") else c["name"] for c in (yt_ov.get("channels") or [])][:4]
-            sys_parts.append(
-                f"YouTube Manager DB: {len(yt_ov.get('channels') or [])} channels ({', '.join(chs) or 'none linked yet'}), "
-                f"{len(yt_ov.get('videos') or [])} logged videos, {yt_ov.get('total_logged_views', 0)} total views."
-            )
+            chs = [f"{c['name']}({c['handle']})" for c in (yt_ov.get("channels") or []) if c.get("handle")][:4]
+            if chs:
+                sys_parts.append(f"Linked YouTube Channels: {', '.join(chs)}.")
+            else:
+                sys_parts.append("No live YouTube @handle is linked yet (only manual test logs if any).")
         except Exception:
             pass
         if research_mode:
@@ -1560,6 +1560,8 @@ def _format_tool_reply(tool_id: str, tool_res: Dict[str, Any]) -> str:
                 "- \"kyu views ruka\" for stall diagnosis"
             )
         return "\n".join(lines)
+    if tool_id == "yt_clear_data" and isinstance(out, dict):
+        return f"Cleared {out.get('deleted_channels', 0)} channel(s) and {out.get('deleted_videos', 0)} logged video(s) from KYROS."
     if tool_id == "yt_add_channel" and isinstance(out, dict):
         ch = out.get("channel") or {}
         return f"Saved YouTube channel: {ch.get('name')} {ch.get('handle', '')}".strip()

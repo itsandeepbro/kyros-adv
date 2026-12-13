@@ -286,6 +286,15 @@ def yt_list_stats(db_path: Path, youtube_api_key: str = "") -> Dict[str, Any]:
     }
 
 
+def yt_clear_data(db_path: Path) -> Dict[str, Any]:
+    """Clear logged YouTube channels and video entries from SQLite."""
+    with sqlite3.connect(str(db_path)) as conn:
+        _ensure_yt_tables(conn)
+        ch_del = conn.execute("DELETE FROM yt_channels").rowcount
+        v_del = conn.execute("DELETE FROM yt_videos").rowcount
+    return {"ok": True, "deleted_channels": ch_del, "deleted_videos": v_del}
+
+
 def _yt_api_get(path: str, params: Dict[str, str], api_key: str, timeout: float = 8.0) -> Dict[str, Any]:
     qs = urllib.parse.urlencode({**params, "key": api_key})
     url = f"https://www.googleapis.com/youtube/v3/{path}?{qs}"

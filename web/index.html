@@ -15,7 +15,7 @@
   <header class="topbar">
     <div class="avatar" aria-hidden="true">K</div>
     <button class="wordmark" id="wordmarkBtn" aria-label="KYROS — tap to change theme" title="Tap to change theme">KYR<span>O</span>S</button>
-    <span class="chip" id="termuxBadge" style="padding:5px 10px;font-size:11px"><span class="dot amber" id="termuxDot"></span><span id="termuxStateTxt">Connecting…</span></span>
+    <span class="chip" id="termuxBadge" style="padding:4px 9px;font-size:11px;white-space:nowrap;flex-shrink:0"><span class="dot amber" id="termuxDot"></span><span id="termuxStateTxt">Off</span></span>
     <div style="flex:1"></div>
     <div class="clock"><span id="clockTime">--:--</span><small id="clockDate">—</small></div>
     <button class="icon-btn" id="settingsBtn" aria-label="Settings">
@@ -90,13 +90,12 @@
 
   <!-- ============ CHAT ============ -->
   <main class="screen chat-screen" id="screen-chat" data-screen>
-    <div class="screen-head row">
+    <div class="chat-top row">
       <button class="icon-btn" id="openHistoryBtn" aria-label="Chat History and Projects" title="Chat History & Projects">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 6h16M4 12h10M4 18h14"/></svg>
       </button>
-      <div class="grow">
-        <h2>Chat</h2>
-        <p id="chatSub">MAYA · General Chat · gemini-4-hydrogen</p>
+      <div class="grow" style="min-width:0">
+        <p id="chatSub" class="small muted" style="margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" hidden></p>
       </div>
       <button class="btn-soft" id="chatLiveBtn" aria-pressed="false" title="Start Live Voice Conversation">Talk</button>
       <button class="btn-soft" id="researchToggleBtn" aria-pressed="false" title="Toggle Web Search Research">Search</button>

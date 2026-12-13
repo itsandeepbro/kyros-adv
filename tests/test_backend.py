@@ -779,6 +779,8 @@ class KyrosV1Tests(unittest.TestCase):
         # 4. Natural language routing for YT stall, YT status, handle lookup & repo push
         self.assertEqual(classify_chat_command("kyu views ruka")["tool_id"], "yt_diagnose_stall")
         self.assertEqual(classify_chat_command("yt channel status")["tool_id"], "yt_stats")
+        self.assertEqual(classify_chat_command("Hey get how much views we get from last vd")["tool_id"], "yt_stats")
+        self.assertEqual(classify_chat_command("clear yt data")["tool_id"], "yt_clear_data")
         self.assertEqual(classify_chat_command("check youtube @demo")["params"]["handle"], "@demo")
         self.assertEqual(classify_chat_command("add yt channel Kyros @kyros")["tool_id"], "yt_add_channel")
         self.assertEqual(classify_chat_command("repo status")["tool_id"], "repo_status")

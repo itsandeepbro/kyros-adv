@@ -70,14 +70,14 @@ async function checkAuthAndBoot() {
     const st = await apiJson("/api/auth/status");
     if (st.authenticated) {
       setCsrfToken(st.csrf_token || "");
-      setConnectionBadge("ok", "Termux live");
+      setConnectionBadge("ok", "On");
       await bootstrapApp();
     } else {
-      setConnectionBadge("amber", "Locked");
+      setConnectionBadge("amber", "Lock");
       showUnlockGate();
     }
   } catch {
-    setConnectionBadge("bad", "Termux offline");
+    setConnectionBadge("bad", "Off");
     showUnlockGate();
   }
 }
@@ -92,7 +92,7 @@ document.getElementById("pairSubmitBtn").addEventListener("click", async () => {
     setCsrfToken(res.csrf_token || "");
     unlockSheet.classList.remove("open");
     pairInput.value = "";
-    setConnectionBadge("ok", "Termux live");
+    setConnectionBadge("ok", "On");
     toast("Session unlocked");
     await bootstrapApp();
   } catch (err) {

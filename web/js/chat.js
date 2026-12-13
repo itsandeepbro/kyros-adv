@@ -87,11 +87,41 @@ function renderAttachChips() {
 }
 
 function updateChatSubtitle(conv = null) {
-  const agent = (conv?.agent_id || currentSettings.active_agent || "maya").toUpperCase();
-  const model = conv?.model_id || currentSettings.active_model || "gemini-4-hydrogen";
-  const scope = conv?.project_name ? `Project: ${conv.project_name}` : "General Chat";
-  const resTag = researchMode ? " · Research ON" : "";
-  chatSub.textContent = `${agent} · ${scope} · ${model}${resTag}`;
+  if (!chatSub) return;
+  if (conv?.project_name) {
+    chatSub.hidden = false;
+    chatSub.textContent = `◈ ${conv.project_name}`;
+  } else {
+    chatSub.hidden = true;
+    chatSub.textContent = "";
+  }
+}
+
+function renderFormattedText(container, rawText) {
+  container.textContent = "";
+  const txt = String(rawText || "");
+  const tokenRe = /(\*\*[^*\n]+\*\*|`[^`\n]+`)/g;
+  let lastIdx = 0;
+  let m;
+  while ((m = tokenRe.exec(txt)) !== null) {
+    if (m.index > lastIdx) {
+      container.appendChild(document.createTextNode(txt.slice(lastIdx, m.index)));
+    }
+    const tok = m[0];
+    if (tok.startsWith("**") && tok.endsWith("**")) {
+      const b = document.createElement("strong");
+      b.textContent = tok.slice(2, -2);
+      container.appendChild(b);
+    } else if (tok.startsWith("`") && tok.endsWith("`")) {
+      const c = document.createElement("code");
+      c.textContent = tok.slice(1, -1);
+      container.appendChild(c);
+    }
+    lastIdx = tokenRe.lastIndex;
+  }
+  if (lastIdx < txt.length) {
+    container.appendChild(document.createTextNode(txt.slice(lastIdx)));
+  }
 }
 
 function scrollChat() {
@@ -110,7 +140,8 @@ function createBubble(role, text = "", meta = {}) {
   el.className = `msg ${role === "user" ? "user" : "ai"}`;
 
   const body = document.createElement("div");
-  body.textContent = text;
+  if (role === "user") body.textContent = text;
+  else renderFormattedText(body, text);
   el.appendChild(body);
 
   if (role !== "user") {
@@ -335,7 +366,7 @@ export async function sendMessage(rawText, opts = {}) {
             aiBubble = createBubble("ai", "");
           }
           accumulated += d.text || "";
-          aiBubble.body.textContent = accumulated;
+          renderFormattedText(aiBubble.body, accumulated);
           scrollChat();
         },
         tool: (d) => {

@@ -24,6 +24,7 @@ from .providers import has_any_ready_provider
 from .repo_yt_tools import (
     commit_and_push_repo,
     get_repo_status,
+    yt_clear_data,
     yt_diagnose_stall,
     yt_fetch_public_channel,
     yt_generate_viral_clips,
@@ -495,6 +496,9 @@ def invoke_tool(
             stats["lookup"] = yt_fetch_public_channel(handle, youtube_api_key=yt_key)
         return {"ok": True, "tool": tool_id, "output": stats}
 
+    if tool_id == "yt_clear_data":
+        return {"ok": True, "tool": tool_id, "output": yt_clear_data(db.db_path)}
+
     if tool_id == "yt_add_channel":
         handle = str(params.get("handle") or "").strip()
         subs = int(params.get("subscribers") or 0)
@@ -670,9 +674,13 @@ def classify_chat_command(raw_text: str) -> Optional[Dict[str, Any]]:
     if m_yt_handle:
         return {"type": "tool", "tool_id": "yt_stats", "params": {"handle": m_yt_handle.group(1)}}
 
-    if re.search(r"\b(?:yt|youtube|channel)\s+(?:stats?|status|analytics|overview|metrics|check|report)\b", lower) or re.match(
-        r"^(?:check|show|my)\s+(?:yt|youtube)(?:\s+channel)?(?:\s+(?:status|stats?))?$", lower
-    ):
+    if re.search(r"\b(?:clear|reset|delete)\s+(?:yt|youtube)\s+(?:data|logs?|stats?|db)\b", lower):
+        return {"type": "tool", "tool_id": "yt_clear_data", "params": {}}
+
+    if re.search(r"\b(?:yt|youtube|channel)\s+(?:stats?|status|analytics|overview|metrics|check|report)\b", lower) or re.search(
+        r"\b(?:last|latest|recent|new)\s+(?:vd|video|short|upload)s?\b.*\bviews?\b|\bviews?\b.*\b(?:last|latest|recent)\s+(?:vd|video|short|upload)\b|kitne\s+views",
+        lower,
+    ) or re.match(r"^(?:check|show|my)\s+(?:yt|youtube)(?:\s+channel)?(?:\s+(?:status|stats?))?$", lower):
         return {"type": "tool", "tool_id": "yt_stats", "params": {}}
 
     if re.search(r"(?:kyu\s+views?\s+ruk|views?\s+kyu\s+ruk|why\s+views?\s+stop|diagnose\s+yt|yt\s+views?\s+(?:down|stalled?)|views?\s+kam)", lower):
