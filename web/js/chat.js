@@ -298,6 +298,7 @@ export async function sendMessage(rawText, opts = {}) {
 
   const text = sendPayloadMsg;
   chatInput.value = "";
+  chatInput.style.height = "auto";
   createBubble("user", displayMsg);
   setOrbState("thinking");
 
@@ -619,6 +620,17 @@ export async function initChat() {
   document.getElementById("chatComposer").addEventListener("submit", (e) => {
     e.preventDefault();
     sendMessage();
+  });
+
+  chatInput.addEventListener("input", () => {
+    chatInput.style.height = "auto";
+    chatInput.style.height = `${Math.min(110, chatInput.scrollHeight)}px`;
+  });
+  chatInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage();
+    }
   });
 
   document.querySelectorAll("[data-prompt]").forEach((btn) => {
