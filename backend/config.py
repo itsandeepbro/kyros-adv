@@ -95,7 +95,7 @@ def generate_pairing_code() -> str:
 class SecretStore:
     """Backend-only API key & token store (env vars + private 0600 JSON). Never exposed to JS."""
 
-    ALLOWED_KEYS = ("gemini_api_key", "openai_api_key", "search_api_key")
+    ALLOWED_KEYS = ("gemini_api_key", "openai_api_key", "search_api_key", "youtube_api_key")
     DYNAMIC_KEY_RE = re.compile(r"^(?:provider|mcp):[A-Za-z0-9_.-]{1,64}$")
     ALIASES = {
         "provider:gemini": "gemini_api_key",
@@ -108,6 +108,7 @@ class SecretStore:
         "provider:openrouter": ("OPENROUTER_API_KEY",),
         "provider:groq": ("GROQ_API_KEY",),
         "search_api_key": ("KYROS_SEARCH_API_KEY", "BRAVE_API_KEY", "TAVILY_API_KEY", "SERPER_API_KEY"),
+        "youtube_api_key": ("KYROS_YOUTUBE_API_KEY", "YOUTUBE_API_KEY"),
     }
 
     def __init__(self, path: Path = SECRETS_PATH):

@@ -1359,7 +1359,7 @@ class KyrosHandler(BaseHTTPRequestHandler):
         except Exception:
             pass
         try:
-            yt_ov = yt_list_stats(self.db.db_path)
+            yt_ov = yt_list_stats(self.db.db_path, youtube_api_key=self.secret_store.get_key("youtube_api_key"))
             chs = [f"{c['name']}({c['handle']})" if c.get("handle") else c["name"] for c in (yt_ov.get("channels") or [])][:4]
             sys_parts.append(
                 f"YouTube Manager DB: {len(yt_ov.get('channels') or [])} channels ({', '.join(chs) or 'none linked yet'}), "
@@ -1377,7 +1377,7 @@ class KyrosHandler(BaseHTTPRequestHandler):
         prov_id = str(prov_obj["id"])
         prov_key = self.secret_store.get_provider_key(prov_id)
 
-        def _consume_provider_stream(target_prov: Dict[str, Any], target_key: str, target_model: str) -> Tuple[bool, Optional[str]]:
+        def _consume_provider_stream(target_prov: Dict[str, Any], target_key: str, target_model: str, prefix_notice: str = "") -> Tuple[bool, Optional[str]]:
             stream = stream_provider_chat(
                 provider=target_prov,
                 api_key=target_key,
@@ -1390,23 +1390,28 @@ class KyrosHandler(BaseHTTPRequestHandler):
                 search_api_key=self.secret_store.get_key("search_api_key"),
             )
             emitted_any = False
+            sent_prefix = False
             for ev in stream:
                 etype = ev.get("type")
                 if etype == "delta":
                     emitted_any = True
+                    if prefix_notice and not sent_prefix:
+                        sent_prefix = True
+                        self._sse_emit("delta", {"text": prefix_notice})
                     self._sse_emit("delta", {"text": ev["text"]})
                 elif etype == "sources":
                     self._sse_emit("sources", ev)
                 elif etype == "error":
                     return emitted_any, str(ev["error"])
                 elif etype == "done":
+                    final_txt = f"{prefix_notice}{ev['text']}" if prefix_notice else ev["text"]
                     meta_out = {
                         "sources": ev.get("sources") or [],
                         "queries": ev.get("queries") or [],
                         "research_status": ev.get("research_status") or "none",
                     }
-                    self.db.add_message(conv_id, "assistant", ev["text"], model_used=ev.get("model") or target_model, meta=meta_out)
-                    self._sse_emit("done", {"conversation_id": conv_id, **ev})
+                    self.db.add_message(conv_id, "assistant", final_txt, model_used=ev.get("model") or target_model, meta=meta_out)
+                    self._sse_emit("done", {"conversation_id": conv_id, **ev, "text": final_txt})
                     return True, None
             return emitted_any, None
 
@@ -1414,7 +1419,8 @@ class KyrosHandler(BaseHTTPRequestHandler):
         if err_msg and not done_ok and prov_id != "local-lfm":
             lfm_prov = self.db.get_provider("local-lfm")
             if lfm_prov:
-                lfm_done, lfm_err = _consume_provider_stream(lfm_prov, "", "LFM2.5-230M-Q4_K_M.gguf")
+                notice = f"[{prov_obj['name']} ({model_id}) unavailable: {err_msg} — answering offline with LFM2.5-230M]\n\n"
+                lfm_done, lfm_err = _consume_provider_stream(lfm_prov, "", "LFM2.5-230M-Q4_K_M.gguf", prefix_notice=notice)
                 if lfm_done and not lfm_err:
                     return
         if err_msg:
@@ -1528,13 +1534,19 @@ def _format_tool_reply(tool_id: str, tool_res: Dict[str, Any]) -> str:
         lines: List[str] = []
         if live_feeds:
             for lf in live_feeds:
-                lines.append(f"Live YouTube Channel: {lf.get('channel_title')} ({lf.get('channel_id')})")
+                extra_stats = ""
+                if isinstance(lf.get("subscriber_count"), int):
+                    extra_stats = f" · {lf['subscriber_count']:,} subs · {lf.get('view_count', 0):,} total views · {lf.get('video_count', 0)} videos"
+                lines.append(f"Live YouTube Channel: {lf.get('channel_title')} ({lf.get('channel_id')}){extra_stats}")
                 for rv in (lf.get("recent_videos") or [])[:5]:
-                    lines.append(f"- {rv['title']} · {rv['views']} views ({rv['published']})")
+                    likes_str = f" · {rv['likes']} likes" if "likes" in rv else ""
+                    lines.append(f"- {rv['title']} · {rv['views']:,} views{likes_str} ({rv['published']})")
         elif lookup and lookup.get("error"):
             lines.append(f"Live lookup notice: {lookup['error']}")
         if chs:
-            lines.append(f"Tracked Channels ({len(chs)}): " + ", ".join(f"{c['name']} {c.get('handle','')}".strip() for c in chs[:5]))
+            lines.append(f"Tracked Channels ({len(chs)}): " + ", ".join(
+                f"{c['name']} {c.get('handle','')} ({c.get('subscribers', 0):,} subs)".strip() for c in chs[:5]
+            ))
         if vids:
             lines.append(f"Logged Videos ({len(vids)}, total {out.get('total_logged_views', 0)} views):")
             for v in vids[:5]:

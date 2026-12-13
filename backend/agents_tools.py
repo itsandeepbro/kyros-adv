@@ -489,19 +489,34 @@ def invoke_tool(
 
     if tool_id == "yt_stats":
         handle = str(params.get("handle") or "").strip()
-        stats = yt_list_stats(db.db_path)
+        yt_key = secrets.get_key("youtube_api_key")
+        stats = yt_list_stats(db.db_path, youtube_api_key=yt_key)
         if handle:
-            stats["lookup"] = yt_fetch_public_channel(handle)
+            stats["lookup"] = yt_fetch_public_channel(handle, youtube_api_key=yt_key)
         return {"ok": True, "tool": tool_id, "output": stats}
 
     if tool_id == "yt_add_channel":
+        handle = str(params.get("handle") or "").strip()
+        subs = int(params.get("subscribers") or 0)
+        name = str(params.get("name") or handle or "").strip()
+        yt_key = secrets.get_key("youtube_api_key")
+        live_info: Dict[str, Any] = {}
+        if handle:
+            live_info = yt_fetch_public_channel(handle, youtube_api_key=yt_key)
+            if live_info.get("ok"):
+                if not subs and isinstance(live_info.get("subscriber_count"), int):
+                    subs = live_info["subscriber_count"]
+                if (not name or name.startswith("@")) and live_info.get("channel_title"):
+                    name = live_info["channel_title"]
         res = yt_upsert_channel(
             db.db_path,
-            name=str(params.get("name") or params.get("handle") or "").strip(),
-            handle=str(params.get("handle") or "").strip(),
+            name=name,
+            handle=handle,
             niche=str(params.get("niche") or "").strip(),
-            subscribers=int(params.get("subscribers") or 0),
+            subscribers=subs,
         )
+        if live_info:
+            res["live"] = live_info
         return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "")}
 
     if tool_id == "yt_log_video":

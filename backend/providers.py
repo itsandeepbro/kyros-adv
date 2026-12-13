@@ -367,9 +367,14 @@ def stream_gemini_chat(
             yield from open_and_stream(make_req(payload))
         except urllib.error.HTTPError as exc:
             body = exc.read(4096).decode("utf-8", "replace") if exc.fp else ""
-            if exc.code == 400 and "thinkingConfig" in payload.get("generationConfig", {}) and "thinking" in body.lower():
+            if exc.code == 400 and "thinkingConfig" in payload.get("generationConfig", {}):
                 payload["generationConfig"].pop("thinkingConfig", None)
-                yield from open_and_stream(make_req(payload))
+                try:
+                    yield from open_and_stream(make_req(payload))
+                except urllib.error.HTTPError as retry_exc:
+                    retry_body = retry_exc.read(4096).decode("utf-8", "replace") if retry_exc.fp else ""
+                    yield {"type": "error", "error": _friendly_http_error(retry_exc.code, retry_body, "Gemini")}
+                    return
             else:
                 yield {"type": "error", "error": _friendly_http_error(exc.code, body, "Gemini")}
                 return

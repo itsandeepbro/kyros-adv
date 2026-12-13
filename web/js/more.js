@@ -412,18 +412,26 @@ async function openProvidersAndSearchInspector() {
       type: "password",
       placeholder: secStatus.search_api_key?.configured ? `Configured (${secStatus.search_api_key.hint}) — blank to keep` : "Optional Search API key",
     });
+    const ytKey = el("input", {
+      className: "text-input",
+      type: "password",
+      placeholder: secStatus.youtube_api_key?.configured ? `Configured (${secStatus.youtube_api_key.hint}) — blank to keep` : "Optional YouTube Data API v3 key",
+    });
 
-    const saveSearchBtn = el("button", { className: "btn-soft", style: { marginTop: "12px", width: "100%" }, textContent: "Save Web Search Settings" });
+    const saveSearchBtn = el("button", { className: "btn-soft", style: { marginTop: "12px", width: "100%" }, textContent: "Save Web Search & YouTube Keys" });
     saveSearchBtn.addEventListener("click", async () => {
-      if (sKey.value.trim()) {
-        await apiJson("/api/secrets", { method: "PUT", body: { search_api_key: sKey.value.trim() } });
+      const secPayload = {};
+      if (sKey.value.trim()) secPayload.search_api_key = sKey.value.trim();
+      if (ytKey.value.trim()) secPayload.youtube_api_key = ytKey.value.trim();
+      if (Object.keys(secPayload).length) {
+        await apiJson("/api/secrets", { method: "PUT", body: secPayload });
       }
       const upd = await apiJson("/api/settings", {
         method: "PUT",
         body: { search_provider: sProv.value, search_base_url: sUrl.value.trim() },
       });
       currentSettings = upd.settings;
-      toast("Web search settings saved");
+      toast("Web search & YouTube settings saved");
       openProvidersAndSearchInspector();
     });
 
@@ -431,6 +439,7 @@ async function openProvidersAndSearchInspector() {
       makeField("Search Backend", sProv),
       makeField("SearXNG Base URL (optional)", sUrl),
       makeField("Search API Key (optional)", sKey),
+      makeField("YouTube Data API v3 Key (optional)", ytKey),
       saveSearchBtn,
     );
   });

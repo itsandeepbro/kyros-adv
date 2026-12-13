@@ -784,6 +784,38 @@ class KyrosV1Tests(unittest.TestCase):
         self.assertEqual(classify_chat_command("repo status")["tool_id"], "repo_status")
         self.assertEqual(classify_chat_command("commit and push: test sync")["tool_id"], "repo_commit_push")
 
+        # 5. YouTube Data API v3 key masking & live channel fetch
+        st, _, s_raw = self._req("/api/secrets", "PUT", {"youtube_api_key": "AIzaFakeYouTubeKey1234567890"}, headers=auth)
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(s_raw)["secrets"]["youtube_api_key"]["configured"])
+        _, _, b_raw = self._req("/api/backup", headers=auth)
+        self.assertNotIn("AIzaFakeYouTubeKey1234567890", b_raw)
+
+        from backend.repo_yt_tools import yt_fetch_public_channel
+        with patch("backend.repo_yt_tools._yt_api_get", side_effect=[
+            {"items": [{"id": "UC1234567890123456789012", "snippet": {"title": "Kyros Tech"}, "statistics": {"subscriberCount": "12500", "viewCount": "340000", "videoCount": "42"}, "contentDetails": {"relatedPlaylists": {"uploads": "UU123"}}}]},
+            {"items": [{"contentDetails": {"videoId": "vid1"}}]},
+            {"items": [{"id": "vid1", "snippet": {"title": "Clip 1", "publishedAt": "2026-12-10T10:00:00Z"}, "statistics": {"viewCount": "9800", "likeCount": "410", "commentCount": "32"}}]},
+        ]):
+            yt_live = yt_fetch_public_channel("@kyros", youtube_api_key="AIzaFakeYouTubeKey1234567890")
+        self.assertTrue(yt_live["ok"])
+        self.assertEqual(yt_live["subscriber_count"], 12500)
+        self.assertEqual(yt_live["recent_videos"][0]["likes"], 410)
+
+        # 6. Gemini HTTP 400 retry without thinkingConfig
+        from backend.providers import stream_gemini_chat
+        http_400 = urllib.error.HTTPError(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent",
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b'{"error":{"code":400,"message":"Request contains an invalid argument.","status":"INVALID_ARGUMENT"}}'),
+        )
+        ok_sse = FakeSSEResponse([b'data: {"candidates":[{"content":{"parts":[{"text":"Gemini live!"}]}}]}\n\n'])
+        with patch("urllib.request.urlopen", side_effect=[http_400, ok_sse]):
+            evs = list(stream_gemini_chat("AIzaFakeKey123", "gemini-3.5-flash-lite", [{"role": "user", "content": "hi"}]))
+        self.assertTrue(any(e.get("type") == "done" and e.get("text") == "Gemini live!" for e in evs))
+
 
 if __name__ == "__main__":
     unittest.main()

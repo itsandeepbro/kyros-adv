@@ -261,7 +261,7 @@ def yt_log_video(
     return {"ok": True, "video": dict(row)}
 
 
-def yt_list_stats(db_path: Path) -> Dict[str, Any]:
+def yt_list_stats(db_path: Path, youtube_api_key: str = "") -> Dict[str, Any]:
     with sqlite3.connect(str(db_path)) as conn:
         conn.row_factory = sqlite3.Row
         _ensure_yt_tables(conn)
@@ -272,9 +272,11 @@ def yt_list_stats(db_path: Path) -> Dict[str, Any]:
     for ch in channels[:3]:
         handle = (ch.get("handle") or "").strip()
         if handle.startswith("@"):
-            pub = yt_fetch_public_channel(handle)
+            pub = yt_fetch_public_channel(handle, youtube_api_key=youtube_api_key)
             if pub.get("ok"):
                 live_feeds.append(pub)
+                if isinstance(pub.get("subscriber_count"), int):
+                    yt_upsert_channel(db_path, ch["name"], handle=handle, subscribers=pub["subscriber_count"])
     return {
         "ok": True,
         "channels": channels,
@@ -284,22 +286,94 @@ def yt_list_stats(db_path: Path) -> Dict[str, Any]:
     }
 
 
-def yt_fetch_public_channel(handle_or_url: str, timeout: float = 8.0) -> Dict[str, Any]:
-    """Fetch public YouTube channel recent uploads via RSS when online (no API key required)."""
+def _yt_api_get(path: str, params: Dict[str, str], api_key: str, timeout: float = 8.0) -> Dict[str, Any]:
+    qs = urllib.parse.urlencode({**params, "key": api_key})
+    url = f"https://www.googleapis.com/youtube/v3/{path}?{qs}"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def yt_fetch_public_channel(
+    handle_or_url: str,
+    youtube_api_key: str = "",
+    timeout: float = 8.0,
+) -> Dict[str, Any]:
+    """Fetch YouTube channel stats & recent uploads via Data API v3 (if key set) or public RSS."""
     raw = str(handle_or_url or "").strip()
     if not raw:
         return {"ok": False, "error": "Channel handle or URL is required."}
 
+    # Extract @handle or UC... channel_id from URL if needed
+    handle_clean = ""
+    channel_id = ""
     if raw.startswith("UC") and len(raw) >= 20 and " " not in raw:
         channel_id = raw
+    elif "/channel/" in raw:
+        m = re.search(r"/channel/(UC[0-9A-Za-z_-]{20,})", raw)
+        if m:
+            channel_id = m.group(1)
+    elif "@" in raw:
+        m = re.search(r"(@[A-Za-z0-9_.-]+)", raw)
+        if m:
+            handle_clean = m.group(1)
+    elif not raw.startswith(("http://", "https://")):
+        handle_clean = f"@{raw.lstrip('@')}"
+
+    api_key = str(youtube_api_key or "").strip()
+    if api_key and (handle_clean or channel_id):
+        try:
+            q_params: Dict[str, str] = {"part": "snippet,statistics,contentDetails"}
+            if channel_id:
+                q_params["id"] = channel_id
+            else:
+                q_params["forHandle"] = handle_clean
+            data = _yt_api_get("channels", q_params, api_key, timeout=timeout)
+            items = data.get("items") or []
+            if items:
+                item = items[0]
+                snip = item.get("snippet") or {}
+                stats = item.get("statistics") or {}
+                uploads_pl = ((item.get("contentDetails") or {}).get("relatedPlaylists") or {}).get("uploads", "")
+                cid = str(item.get("id") or channel_id)
+                recent: List[Dict[str, Any]] = []
+                if uploads_pl:
+                    pl_data = _yt_api_get("playlistItems", {"part": "snippet,contentDetails", "playlistId": uploads_pl, "maxResults": "5"}, api_key, timeout=timeout)
+                    vid_ids = [((it.get("contentDetails") or {}).get("videoId") or "") for it in (pl_data.get("items") or [])]
+                    vid_ids = [v for v in vid_ids if v]
+                    if vid_ids:
+                        v_data = _yt_api_get("videos", {"part": "snippet,statistics", "id": ",".join(vid_ids)}, api_key, timeout=timeout)
+                        for v in (v_data.get("items") or []):
+                            vs = v.get("snippet") or {}
+                            vst = v.get("statistics") or {}
+                            recent.append({
+                                "title": str(vs.get("title") or ""),
+                                "video_id": str(v.get("id") or ""),
+                                "published": str(vs.get("publishedAt") or "")[:10],
+                                "views": int(vst.get("viewCount") or 0),
+                                "likes": int(vst.get("likeCount") or 0),
+                                "comments": int(vst.get("commentCount") or 0),
+                            })
+                return {
+                    "ok": True,
+                    "source": "youtube-data-api-v3",
+                    "channel_title": str(snip.get("title") or handle_clean or cid),
+                    "channel_id": cid,
+                    "handle": handle_clean or str(snip.get("customUrl") or ""),
+                    "subscriber_count": int(stats.get("subscriberCount") or 0),
+                    "view_count": int(stats.get("viewCount") or 0),
+                    "video_count": int(stats.get("videoCount") or 0),
+                    "recent_videos": recent,
+                }
+        except Exception:
+            pass  # Fall back gracefully to public RSS below
+
+    if channel_id:
         target_url = f"https://www.youtube.com/channel/{channel_id}"
+    elif raw.startswith(("http://", "https://")):
+        target_url = raw
     else:
-        if raw.startswith(("http://", "https://")):
-            target_url = raw
-        else:
-            handle = raw if raw.startswith("@") else f"@{raw.lstrip('@')}"
-            target_url = f"https://www.youtube.com/{urllib.parse.quote(handle)}"
-        channel_id = ""
+        target_url = f"https://www.youtube.com/{urllib.parse.quote(handle_clean or raw)}"
 
     headers = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36"}
     try:
@@ -333,7 +407,7 @@ def yt_fetch_public_channel(handle_or_url: str, timeout: float = 8.0) -> Dict[st
             views_el = ent.find(".//media:statistics", ns)
             views = int(views_el.attrib.get("views", "0")) if views_el is not None and views_el.attrib.get("views", "").isdigit() else 0
             entries.append({"title": title, "video_id": vid_id, "published": pub[:10], "views": views})
-        return {"ok": True, "channel_title": ch_title, "channel_id": channel_id, "recent_videos": entries}
+        return {"ok": True, "source": "public-rss", "channel_title": ch_title, "channel_id": channel_id, "recent_videos": entries}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"Live YouTube lookup unavailable ({exc})."}
 
