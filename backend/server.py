@@ -49,6 +49,7 @@ from .providers import (
     list_all_models_with_status,
     stream_provider_chat,
 )
+from .repo_yt_tools import yt_list_stats
 from .study_importer import (
     ensure_default_study_seed,
     import_external_sqlite,
@@ -1357,6 +1358,15 @@ class KyrosHandler(BaseHTTPRequestHandler):
             )
         except Exception:
             pass
+        try:
+            yt_ov = yt_list_stats(self.db.db_path)
+            chs = [f"{c['name']}({c['handle']})" if c.get("handle") else c["name"] for c in (yt_ov.get("channels") or [])][:4]
+            sys_parts.append(
+                f"YouTube Manager DB: {len(yt_ov.get('channels') or [])} channels ({', '.join(chs) or 'none linked yet'}), "
+                f"{len(yt_ov.get('videos') or [])} logged videos, {yt_ov.get('total_logged_views', 0)} total views."
+            )
+        except Exception:
+            pass
         if research_mode:
             sys_parts.append("Research mode is active: ground factual claims in search results and clearly distinguish verified facts from analysis.")
 
@@ -1510,6 +1520,40 @@ def _format_tool_reply(tool_id: str, tool_res: Dict[str, Any]) -> str:
             f"Detail: {out.get('commit_detail')}\n"
             + ("\n".join(push_lines) if push_lines else "")
         ).strip()
+    if tool_id == "yt_stats" and isinstance(out, dict):
+        chs = out.get("channels") or []
+        vids = out.get("videos") or []
+        lookup = out.get("lookup") or {}
+        live_feeds = out.get("live_feeds") or ([] if not lookup.get("ok") else [lookup])
+        lines: List[str] = []
+        if live_feeds:
+            for lf in live_feeds:
+                lines.append(f"Live YouTube Channel: {lf.get('channel_title')} ({lf.get('channel_id')})")
+                for rv in (lf.get("recent_videos") or [])[:5]:
+                    lines.append(f"- {rv['title']} · {rv['views']} views ({rv['published']})")
+        elif lookup and lookup.get("error"):
+            lines.append(f"Live lookup notice: {lookup['error']}")
+        if chs:
+            lines.append(f"Tracked Channels ({len(chs)}): " + ", ".join(f"{c['name']} {c.get('handle','')}".strip() for c in chs[:5]))
+        if vids:
+            lines.append(f"Logged Videos ({len(vids)}, total {out.get('total_logged_views', 0)} views):")
+            for v in vids[:5]:
+                lines.append(f"- [{v['channel_name']}] {v['title']}: {v['views']} views, CTR {v['ctr_percent']}%, Retention {v['avg_retention_percent']}%")
+        if not lines:
+            return (
+                "No YouTube channels or videos are logged in KYROS yet (and YouTube Studio private analytics require linking/logging).\n"
+                "You can tell me:\n"
+                "- \"add yt channel @YourHandle\"\n"
+                "- \"log yt video My Title | views 450 | ctr 3.8 | retention 52\"\n"
+                "- \"kyu views ruka\" for stall diagnosis"
+            )
+        return "\n".join(lines)
+    if tool_id == "yt_add_channel" and isinstance(out, dict):
+        ch = out.get("channel") or {}
+        return f"Saved YouTube channel: {ch.get('name')} {ch.get('handle', '')}".strip()
+    if tool_id == "yt_log_video" and isinstance(out, dict):
+        v = out.get("video") or {}
+        return f"Logged video '{v.get('title')}' for {v.get('channel_name')}: {v.get('views')} views, CTR {v.get('ctr_percent')}%, Retention {v.get('avg_retention_percent')}%."
     if tool_id == "yt_diagnose_stall" and isinstance(out, dict):
         reasons = "\n".join(f"- {r}" for r in (out.get("reasons") or []))
         actions = "\n".join(f"- {a}" for a in (out.get("actions") or []))

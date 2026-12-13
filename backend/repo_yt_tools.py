@@ -5,6 +5,10 @@ from __future__ import annotations
 import re
 import sqlite3
 import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -264,7 +268,74 @@ def yt_list_stats(db_path: Path) -> Dict[str, Any]:
         channels = [dict(r) for r in conn.execute("SELECT * FROM yt_channels ORDER BY updated_at DESC").fetchall()]
         videos = [dict(r) for r in conn.execute("SELECT * FROM yt_videos ORDER BY id DESC LIMIT 20").fetchall()]
     total_views = sum(v.get("views", 0) for v in videos)
-    return {"ok": True, "channels": channels, "videos": videos, "total_logged_views": total_views}
+    live_feeds: List[Dict[str, Any]] = []
+    for ch in channels[:3]:
+        handle = (ch.get("handle") or "").strip()
+        if handle.startswith("@"):
+            pub = yt_fetch_public_channel(handle)
+            if pub.get("ok"):
+                live_feeds.append(pub)
+    return {
+        "ok": True,
+        "channels": channels,
+        "videos": videos,
+        "total_logged_views": total_views,
+        "live_feeds": live_feeds,
+    }
+
+
+def yt_fetch_public_channel(handle_or_url: str, timeout: float = 8.0) -> Dict[str, Any]:
+    """Fetch public YouTube channel recent uploads via RSS when online (no API key required)."""
+    raw = str(handle_or_url or "").strip()
+    if not raw:
+        return {"ok": False, "error": "Channel handle or URL is required."}
+
+    if raw.startswith("UC") and len(raw) >= 20 and " " not in raw:
+        channel_id = raw
+        target_url = f"https://www.youtube.com/channel/{channel_id}"
+    else:
+        if raw.startswith(("http://", "https://")):
+            target_url = raw
+        else:
+            handle = raw if raw.startswith("@") else f"@{raw.lstrip('@')}"
+            target_url = f"https://www.youtube.com/{urllib.parse.quote(handle)}"
+        channel_id = ""
+
+    headers = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36"}
+    try:
+        if not channel_id:
+            req = urllib.request.Request(target_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                html = resp.read(262144).decode("utf-8", "replace")
+            m = re.search(r'"externalId"\s*:\s*"(UC[0-9A-Za-z_-]{20,})"', html) or re.search(
+                r'channel_id=(UC[0-9A-Za-z_-]{20,})', html
+            )
+            if not m:
+                return {"ok": False, "error": f"Could not resolve YouTube channel_id for {raw}."}
+            channel_id = m.group(1)
+
+        rss_url = f"https://www.youtube.com/feeds/videos.xml?channel_id={urllib.parse.quote(channel_id)}"
+        rss_req = urllib.request.Request(rss_url, headers=headers)
+        with urllib.request.urlopen(rss_req, timeout=timeout) as resp:
+            xml_txt = resp.read(262144).decode("utf-8", "replace")
+        root = ET.fromstring(xml_txt)
+        ns = {
+            "atom": "http://www.w3.org/2005/Atom",
+            "media": "http://search.yahoo.com/mrss/",
+            "yt": "http://www.youtube.com/xml/schemas/2015",
+        }
+        ch_title = (root.findtext("atom:title", default="", namespaces=ns) or raw).strip()
+        entries: List[Dict[str, Any]] = []
+        for ent in root.findall("atom:entry", ns)[:5]:
+            title = (ent.findtext("atom:title", default="", namespaces=ns) or "").strip()
+            pub = (ent.findtext("atom:published", default="", namespaces=ns) or "").strip()
+            vid_id = (ent.findtext("yt:videoId", default="", namespaces=ns) or "").strip()
+            views_el = ent.find(".//media:statistics", ns)
+            views = int(views_el.attrib.get("views", "0")) if views_el is not None and views_el.attrib.get("views", "").isdigit() else 0
+            entries.append({"title": title, "video_id": vid_id, "published": pub[:10], "views": views})
+        return {"ok": True, "channel_title": ch_title, "channel_id": channel_id, "recent_videos": entries}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"Live YouTube lookup unavailable ({exc})."}
 
 
 def yt_diagnose_stall(db_path: Path, channel_name: str = "") -> Dict[str, Any]:

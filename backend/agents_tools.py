@@ -25,9 +25,11 @@ from .repo_yt_tools import (
     commit_and_push_repo,
     get_repo_status,
     yt_diagnose_stall,
+    yt_fetch_public_channel,
     yt_generate_viral_clips,
     yt_list_stats,
     yt_log_video,
+    yt_upsert_channel,
 )
 from .termux_bridge import (
     execute_allowlisted_command,
@@ -486,7 +488,21 @@ def invoke_tool(
         return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "")}
 
     if tool_id == "yt_stats":
-        return {"ok": True, "tool": tool_id, "output": yt_list_stats(db.db_path)}
+        handle = str(params.get("handle") or "").strip()
+        stats = yt_list_stats(db.db_path)
+        if handle:
+            stats["lookup"] = yt_fetch_public_channel(handle)
+        return {"ok": True, "tool": tool_id, "output": stats}
+
+    if tool_id == "yt_add_channel":
+        res = yt_upsert_channel(
+            db.db_path,
+            name=str(params.get("name") or params.get("handle") or "").strip(),
+            handle=str(params.get("handle") or "").strip(),
+            niche=str(params.get("niche") or "").strip(),
+            subscribers=int(params.get("subscribers") or 0),
+        )
+        return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "")}
 
     if tool_id == "yt_log_video":
         res = yt_log_video(
@@ -620,10 +636,31 @@ def classify_chat_command(raw_text: str) -> Optional[Dict[str, Any]]:
         want_push = "push" in lower
         return {"type": "tool", "tool_id": "repo_commit_push", "params": {"message": msg, "push": want_push, "remotes": ["origin", "adv"]}}
 
-    if re.match(r"^(?:yt|youtube|channel)\s+stats$", lower):
+    m_yt_add = re.match(r"^(?:add|link|save|track)\s+(?:yt|youtube)\s+(?:channel\s+)?(.+)$", text, re.IGNORECASE)
+    if m_yt_add and "video" not in lower:
+        spec = m_yt_add.group(1).strip()
+        h_m = re.search(r"(@[A-Za-z0-9_.-]+)", spec)
+        sub_m = re.search(r"(\d+)\s*subs?", spec, re.I)
+        return {
+            "type": "tool",
+            "tool_id": "yt_add_channel",
+            "params": {
+                "name": spec.split("@")[0].strip() or (h_m.group(1) if h_m else spec),
+                "handle": h_m.group(1) if h_m else "",
+                "subscribers": int(sub_m.group(1)) if sub_m else 0,
+            },
+        }
+
+    m_yt_handle = re.search(r"(?:yt|youtube|channel).*?(@[A-Za-z0-9_.-]+)", text, re.IGNORECASE)
+    if m_yt_handle:
+        return {"type": "tool", "tool_id": "yt_stats", "params": {"handle": m_yt_handle.group(1)}}
+
+    if re.search(r"\b(?:yt|youtube|channel)\s+(?:stats?|status|analytics|overview|metrics|check|report)\b", lower) or re.match(
+        r"^(?:check|show|my)\s+(?:yt|youtube)(?:\s+channel)?(?:\s+(?:status|stats?))?$", lower
+    ):
         return {"type": "tool", "tool_id": "yt_stats", "params": {}}
 
-    if re.search(r"(?:kyu\s+views?\s+ruk|views?\s+kyu\s+ruk|why\s+views?\s+stop|diagnose\s+yt|yt\s+views?\s+(?:down|stalled?))", lower):
+    if re.search(r"(?:kyu\s+views?\s+ruk|views?\s+kyu\s+ruk|why\s+views?\s+stop|diagnose\s+yt|yt\s+views?\s+(?:down|stalled?)|views?\s+kam)", lower):
         return {"type": "tool", "tool_id": "yt_diagnose_stall", "params": {}}
 
     m_yt_log = re.match(r"^(?:log|add)\s+(?:yt|youtube)\s+video\s+(.+)$", text, re.IGNORECASE)
