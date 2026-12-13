@@ -24,7 +24,11 @@ const historySheet = document.getElementById("historySheet");
 const historyList = document.getElementById("historyList");
 const projectCreateBox = document.getElementById("projectCreateBox");
 const researchBtn = document.getElementById("researchToggleBtn");
-const pinCurrentBtn = document.getElementById("pinCurrentChatBtn");
+const chatAttachBtn = document.getElementById("chatAttachBtn");
+const chatFileInput = document.getElementById("chatFileInput");
+const chatAttachChips = document.getElementById("chatAttachChips");
+const chatModelSelect = document.getElementById("chatModelSelect");
+let attachedFiles = [];
 
 export function syncChatSettings(settings) {
   currentSettings = settings || {};
@@ -37,6 +41,49 @@ export function syncChatSettings(settings) {
     },
   });
   updateChatSubtitle();
+  refreshChatModelSelect();
+}
+
+export async function refreshChatModelSelect() {
+  if (!chatModelSelect) return;
+  try {
+    const res = await apiJson("/api/models");
+    const allModels = res.models || [];
+    const avail = allModels.filter((m) => m.available);
+    const list = avail.length ? avail : allModels.slice(0, 1);
+    const activeId = res.active_model || currentSettings.active_model || "";
+    const activeProv = res.active_provider || currentSettings.active_provider || "";
+
+    chatModelSelect.innerHTML = "";
+    list.forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = `${m.provider}::${m.id}`;
+      opt.textContent = m.label || m.id;
+      if (m.id === activeId && m.provider === activeProv) opt.selected = true;
+      chatModelSelect.appendChild(opt);
+    });
+  } catch {}
+}
+
+function renderAttachChips() {
+  if (!chatAttachChips) return;
+  chatAttachChips.innerHTML = "";
+  if (!attachedFiles.length) {
+    chatAttachChips.hidden = true;
+    return;
+  }
+  chatAttachChips.hidden = false;
+  attachedFiles.forEach((f, idx) => {
+    const pill = document.createElement("button");
+    pill.type = "button";
+    pill.className = "pin-pill";
+    pill.textContent = `📎 ${f.name} ✕`;
+    pill.addEventListener("click", () => {
+      attachedFiles.splice(idx, 1);
+      renderAttachChips();
+    });
+    chatAttachChips.appendChild(pill);
+  });
 }
 
 function updateChatSubtitle(conv = null) {
@@ -180,7 +227,6 @@ export async function openConversation(convId) {
   const conv = res.conversation;
   currentConvId = conv.id;
   currentProjectId = conv.project_id || null;
-  pinCurrentBtn.style.color = conv.pinned ? "var(--accent)" : "";
   updateChatSubtitle(conv);
 
   chatLog.innerHTML = "";
@@ -225,8 +271,8 @@ export async function startNewConversation(projectId = currentProjectId) {
 
 export async function sendMessage(rawText, opts = {}) {
   stopSpeaking();
-  const text = (rawText ?? chatInput.value).trim();
-  if (!text) return { text: "", error: "" };
+  const baseText = (rawText ?? chatInput.value).trim();
+  if (!baseText && !attachedFiles.length) return { text: "", error: "" };
   if (activeController) activeController.abort();
   activeController = new AbortController();
 
@@ -234,8 +280,25 @@ export async function sendMessage(rawText, opts = {}) {
     await startNewConversation(currentProjectId);
   }
 
+  let displayMsg = baseText;
+  let sendPayloadMsg = baseText;
+  if (attachedFiles.length) {
+    const names = attachedFiles.map((f) => f.name).join(", ");
+    displayMsg = baseText ? `${baseText}\n📎 ${names}` : `📎 ${names}`;
+    const fileBlocks = attachedFiles.map((f) => {
+      if (f.textContent !== null) {
+        return `[File: ${f.name}]\n\`\`\`\n${f.textContent}\n\`\`\``;
+      }
+      return `[Attached file: ${f.name} (${f.type || "binary"}, ${Math.round(f.size / 1024)} KB)]`;
+    }).join("\n\n");
+    sendPayloadMsg = baseText ? `${baseText}\n\n${fileBlocks}` : `Analyze the attached file(s):\n\n${fileBlocks}`;
+    attachedFiles = [];
+    renderAttachChips();
+  }
+
+  const text = sendPayloadMsg;
   chatInput.value = "";
-  createBubble("user", text);
+  createBubble("user", displayMsg);
   setOrbState("thinking");
 
   const typing = document.createElement("div");
@@ -579,18 +642,42 @@ export async function initChat() {
     toast(researchMode ? "Gemini Web Research enabled" : "Standard chat mode");
   });
 
-  pinCurrentBtn.addEventListener("click", async () => {
-    if (!currentConvId) return;
-    const cur = await apiJson(`/api/conversations/${encodeURIComponent(currentConvId)}`);
-    const nextPinned = !cur.conversation.pinned;
-    await apiJson(`/api/conversations/${encodeURIComponent(currentConvId)}`, {
-      method: "PATCH",
-      body: { pinned: nextPinned },
+  if (chatAttachBtn && chatFileInput) {
+    chatAttachBtn.addEventListener("click", () => chatFileInput.click());
+    chatFileInput.addEventListener("change", async () => {
+      const files = Array.from(chatFileInput.files || []);
+      for (const file of files.slice(0, 4)) {
+        const isText = /^text\//i.test(file.type) || /\.(txt|md|py|js|ts|json|csv|html|css|xml|log|sh|yaml|yml)$/i.test(file.name);
+        let textContent = null;
+        if (isText && file.size <= 65536) {
+          try {
+            textContent = await file.text();
+          } catch {}
+        }
+        attachedFiles.push({ name: file.name, size: file.size, type: file.type, textContent });
+      }
+      chatFileInput.value = "";
+      renderAttachChips();
     });
-    pinCurrentBtn.style.color = nextPinned ? "var(--accent)" : "";
-    loadPinnedBar();
-    toast(nextPinned ? "Conversation pinned" : "Unpinned");
-  });
+  }
+
+  if (chatModelSelect) {
+    chatModelSelect.addEventListener("change", async () => {
+      const [provider, model] = (chatModelSelect.value || "").split("::");
+      if (!provider || !model) return;
+      try {
+        const updated = await apiJson("/api/settings", {
+          method: "PUT",
+          body: { active_provider: provider, active_model: model },
+        });
+        currentSettings = updated.settings;
+        updateChatSubtitle();
+        toast(`Model: ${model}`);
+      } catch (err) {
+        toast(err.message || "Failed switching model");
+      }
+    });
+  }
 
   document.getElementById("openHistoryBtn").addEventListener("click", async () => {
     historySheet.classList.add("open");
