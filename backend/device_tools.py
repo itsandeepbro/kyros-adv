@@ -413,7 +413,7 @@ def open_android_app(app_name: str, query: str = "") -> Dict[str, Any]:
     }
 
 
-@needle_tool(triggers=[r"\b(run|execute|check)\b.*\b(git status|git log|ls|pwd|workspace)\b", r"\bantigem\s+command\b"])
+@needle_tool(triggers=[r"^\s*(?:antigem\s+command|git\s+(?:status|log|branch|diff)|workspace\s+ls)\b"])
 def run_antigem_command(command: str) -> Dict[str, Any]:
     """Execute a safe allowlisted Termux/AntiGem workspace command via termux_bridge."""
     clean = str(command or "").strip()

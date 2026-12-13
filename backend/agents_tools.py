@@ -5,21 +5,26 @@ from __future__ import annotations
 import json
 import re
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .automation import (
     artemis_execute_in_app_query,
     artemis_open_app,
+    artemis_open_multiple_apps,
     artemis_torch,
     build_in_app_intent_plan,
     get_text_hierarchy_status,
     list_installed_packages,
     needle3_route_command,
+    parse_multi_app_open,
+    split_multitask_clauses,
 )
 from .config import SecretStore
 from .database import KyrosDatabase
 from .mcp_client import mcp_call_tool
+from .multi_agent import run_multi_agent_work
 from .providers import has_any_ready_provider
 from .repo_yt_tools import (
     commit_and_push_repo,
@@ -317,7 +322,7 @@ def get_agents_catalog(secrets: SecretStore, db: Optional[KyrosDatabase] = None)
     def tools_for(agent_id: str) -> List[Dict[str, Any]]:
         return [t for t in tools if agent_id in t["agent_ids"]]
 
-    return [
+    agents = [
         {
             "id": "maya",
             "badge": "M",
@@ -327,6 +332,18 @@ def get_agents_catalog(secrets: SecretStore, db: Optional[KyrosDatabase] = None)
             "available": ai_ready,
             "status_text": "Ready" if ai_ready else "Configure Provider / API Key",
             "tools": tools_for("maya"),
+            "is_custom": False,
+        },
+        {
+            "id": "swarm",
+            "badge": "SW",
+            "name": "MULTI-AGENT TEAM",
+            "role": "Parallel Agent Swarm",
+            "description": "Runs Planner, Builder, Reviewer, and your custom working agents concurrently on complex tasks.",
+            "available": ai_ready,
+            "status_text": "Multi-Agent Ready" if ai_ready else "Configure AI Provider",
+            "tools": tools_for("maya"),
+            "is_custom": False,
         },
         {
             "id": "research",
@@ -337,6 +354,7 @@ def get_agents_catalog(secrets: SecretStore, db: Optional[KyrosDatabase] = None)
             "available": ai_ready,
             "status_text": "Ready" if ai_ready else "Configure AI Provider",
             "tools": tools_for("research"),
+            "is_custom": False,
         },
         {
             "id": "needle3",
@@ -347,16 +365,18 @@ def get_agents_catalog(secrets: SecretStore, db: Optional[KyrosDatabase] = None)
             "available": True,
             "status_text": "Offline Ready",
             "tools": tools_for("needle3"),
+            "is_custom": False,
         },
         {
             "id": "artemis",
             "badge": "A",
             "name": "ARTEMIS",
             "role": "Offline App & UI Ops",
-            "description": "Opens installed apps offline, runs in-app deep-link queries, and tracks Phase 7 Accessibility Text Hierarchy.",
+            "description": "Opens single or multiple installed apps offline, runs in-app deep-link queries, and tracks Text Hierarchy.",
             "available": True,
             "status_text": "Offline Ready",
             "tools": tools_for("artemis"),
+            "is_custom": False,
         },
         {
             "id": "study",
@@ -367,6 +387,7 @@ def get_agents_catalog(secrets: SecretStore, db: Optional[KyrosDatabase] = None)
             "available": True,
             "status_text": "Ready (Local SQLite)",
             "tools": tools_for("study"),
+            "is_custom": False,
         },
         {
             "id": "termux",
@@ -377,6 +398,7 @@ def get_agents_catalog(secrets: SecretStore, db: Optional[KyrosDatabase] = None)
             "available": True,
             "status_text": "Ready (Local Termux)",
             "tools": tools_for("termux"),
+            "is_custom": False,
         },
         {
             "id": "mcp",
@@ -387,8 +409,25 @@ def get_agents_catalog(secrets: SecretStore, db: Optional[KyrosDatabase] = None)
             "available": mcp_ready,
             "status_text": f"{len(tools_for('mcp'))} synced tool(s)" if mcp_ready else "Add server in More -> MCP",
             "tools": tools_for("mcp"),
+            "is_custom": False,
         },
     ]
+
+    if db is not None:
+        for ca in db.list_custom_agents():
+            agents.append({
+                "id": ca["id"],
+                "badge": ca.get("badge") or "AG",
+                "name": ca["name"],
+                "role": ca.get("role") or "Custom Agent",
+                "description": ca.get("system_prompt") or "Custom specialized working agent.",
+                "available": ai_ready or bool(ca.get("enabled", 1)),
+                "status_text": "Custom Worker",
+                "tools": tools_for("maya"),
+                "is_custom": True,
+            })
+
+    return agents
 
 
 def invoke_tool(
@@ -423,6 +462,69 @@ def invoke_tool(
     # --- Artemis Offline Automation ---
     if tool_id == "artemis_installed_apps":
         res = list_installed_packages(user_only=bool(params.get("user_only", False)), filter_query=str(params.get("filter") or ""))
+        return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "")}
+
+    if tool_id == "artemis_open_multiple_apps":
+        apps = params.get("apps") or []
+        if not isinstance(apps, list) or not apps:
+            return {"ok": False, "tool": tool_id, "error": "List of app names is required."}
+        res = artemis_open_multiple_apps([str(a) for a in apps])
+        db.log_audit("artemis", "open_multiple_apps", ",".join(str(a) for a in apps)[:120], "ok" if res.get("ok") else "error")
+        return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "")}
+
+    if tool_id == "multi_task":
+        clauses = [str(c).strip() for c in (params.get("clauses") or []) if str(c).strip()]
+        if not clauses:
+            return {"ok": False, "tool": tool_id, "error": "No multitask clauses provided."}
+
+        def _exec_clause(clause_txt: str) -> Dict[str, Any]:
+            sub = classify_chat_command(clause_txt, allow_multi=False)
+            if not sub:
+                return {"clause": clause_txt, "ok": False, "error": "Not a deterministic tool"}
+            if sub.get("type") == "blocked":
+                return {"clause": clause_txt, "ok": False, "blocked": True, "error": sub["message"]}
+            out_r = invoke_tool(sub["tool_id"], sub["params"], db, secrets, roots)
+            if out_r.get("requires_approval"):
+                return {"clause": clause_txt, "ok": False, "requires_approval": True, "approval": out_r["approval"]}
+            return {"clause": clause_txt, "tool_id": sub["tool_id"], **out_r}
+
+        with ThreadPoolExecutor(max_workers=min(4, len(clauses))) as pool:
+            step_results = list(pool.map(_exec_clause, clauses))
+
+        # Collect any launchable app/browser actions across tasks
+        actions: List[Dict[str, Any]] = []
+        for sr in step_results:
+            o = sr.get("output")
+            if isinstance(o, dict):
+                if isinstance(o.get("actions"), list):
+                    actions.extend(o["actions"])
+                elif o.get("open_url") or o.get("launch_intent_url"):
+                    actions.append({
+                        "app": o.get("app") or sr.get("clause"),
+                        "package": o.get("package") or "",
+                        "open_url": o.get("open_url") or "",
+                        "launch_intent_url": o.get("launch_intent_url") or "",
+                    })
+        return {
+            "ok": any(r.get("ok") for r in step_results),
+            "tool": tool_id,
+            "output": {"count": len(step_results), "steps": step_results, "actions": actions},
+        }
+
+    if tool_id == "create_agent":
+        name = str(params.get("name") or "").strip()
+        role = str(params.get("role") or "Specialist Worker").strip()
+        prompt = str(params.get("system_prompt") or params.get("instruction") or "").strip()
+        if not name:
+            return {"ok": False, "tool": tool_id, "error": "Agent name is required."}
+        created = db.create_custom_agent(name=name, role=role, system_prompt=prompt)
+        db.log_audit("agents", "create", created["name"], "ok")
+        return {"ok": True, "tool": tool_id, "output": {"agent": created}}
+
+    if tool_id == "multi_agent_work":
+        goal = str(params.get("goal") or "").strip()
+        res = run_multi_agent_work(goal, db, secrets, roots)
+        db.log_audit("agents", "multi_agent_work", goal[:80], "ok" if res.get("ok") else "error")
         return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "")}
 
     if tool_id == "artemis_open_app":
@@ -629,8 +731,8 @@ def invoke_tool(
     return {"ok": False, "tool": tool_id, "error": f"Unknown tool: {tool_id}"}
 
 
-def classify_chat_command(raw_text: str) -> Optional[Dict[str, Any]]:
-    """Intercept explicit Termux, Needle 3 / Artemis offline automation, or dangerous commands."""
+def classify_chat_command(raw_text: str, allow_multi: bool = True) -> Optional[Dict[str, Any]]:
+    """Intercept explicit Termux, Needle 3 / Artemis, Multi-Task, Multi-App, or Multi-Agent commands."""
     text = raw_text.strip()
     lower = text.lower()
 
@@ -639,6 +741,45 @@ def classify_chat_command(raw_text: str) -> Optional[Dict[str, Any]]:
             "type": "blocked",
             "message": "Blocked by KYROS safety rules: unrestricted shell execution, destructive flags (`rm -rf`, `sudo`), and credential/secret file access are never allowed.",
         }
+
+    if allow_multi:
+        # A. Create custom working agent via chat ("create agent Coder: ...", "make agent StudyBot for ...")
+        m_ca = re.match(
+            r"^(?:create|make|add|new)\s+(?:an?\s+|working\s+)?agent\s+([A-Za-z0-9 _.-]{2,40}?)(?:\s*(?::|-|\bfor\b|\bto\b)\s*(.+))?$",
+            text,
+            re.IGNORECASE,
+        )
+        if m_ca:
+            ag_name = m_ca.group(1).strip()
+            ag_inst = (m_ca.group(2) or f"Specialized working agent for {ag_name}").strip()
+            return {
+                "type": "tool",
+                "tool_id": "create_agent",
+                "params": {"name": ag_name, "role": "Custom Worker", "system_prompt": ag_inst},
+            }
+
+        # B. Invoke multi-agent working team ("use multiple agents to ...", "multi agent ...", "swarm ...")
+        m_ma = re.match(
+            r"^(?:use\s+(?:multiple|multi)\s+agents?\s+(?:for|to|on)|(?:multi[\s-]?agent|agent\s+team|swarm)\s*(?::|-|\bon\b|\bfor\b|\bto\b)?)\s+(.+)$",
+            text,
+            re.IGNORECASE,
+        )
+        if m_ma:
+            return {"type": "tool", "tool_id": "multi_agent_work", "params": {"goal": m_ma.group(1).strip()}}
+
+        # C. Open multiple apps in one instruction ("open youtube and whatsapp", "launch chrome, spotify and settings")
+        multi_apps = parse_multi_app_open(text)
+        if len(multi_apps) >= 2:
+            return {"type": "tool", "tool_id": "artemis_open_multiple_apps", "params": {"apps": multi_apps}}
+
+        # D. Compound multitask ("check battery and turn on flashlight then repo status")
+        clauses = split_multitask_clauses(text)
+        if len(clauses) >= 2:
+            matched_clauses = [classify_chat_command(c, allow_multi=False) for c in clauses]
+            if any(m and m.get("type") == "blocked" for m in matched_clauses):
+                return next(m for m in matched_clauses if m and m.get("type") == "blocked")
+            if all(m is not None for m in matched_clauses):
+                return {"type": "tool", "tool_id": "multi_task", "params": {"clauses": clauses}}
 
     if re.match(r"^(?:device\s+(?:info|stats|status)|check\s+(?:ram|storage|memory)|termux\s+status)$", lower):
         return {"type": "tool", "tool_id": "device_telemetry", "params": {}}

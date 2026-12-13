@@ -818,6 +818,73 @@ class KyrosV1Tests(unittest.TestCase):
             evs = list(stream_gemini_chat("AIzaFakeKey123", "gemini-3.5-flash-lite", [{"role": "user", "content": "hi"}]))
         self.assertTrue(any(e.get("type") == "done" and e.get("text") == "Gemini live!" for e in evs))
 
+    def test_creations_multitask_multiapp_and_multi_agent_swarm(self):
+        from backend.creations import extract_and_save_creation, get_latest_creation_context
+        from backend.multi_agent import run_multi_agent_work
+
+        auth = self._pair_cookie()
+
+        # 1. Creation builder & refiner + live /creations/ serving with no-store header
+        ai_html = (
+            "Here is your puzzle game:\n"
+            "```html\n<!-- kyros-app: puzzle_game.html -->\n"
+            "<!DOCTYPE html><html><body><h1>Glass Puzzle</h1></body></html>\n```"
+        )
+        saved = extract_and_save_creation(self.cfg.data_dir, ai_html, "Make puzzle game with glassmorphic ui and run it")
+        self.assertIsNotNone(saved)
+        self.assertEqual(saved["url"], "/creations/puzzle_game.html")
+
+        ctx = get_latest_creation_context(self.cfg.data_dir, "refine puzzle game with timer")
+        self.assertIn("Glass Puzzle", ctx)
+
+        st, hdrs, body = self._req("/creations/puzzle_game.html", headers=auth)
+        self.assertEqual(st, 200)
+        self.assertIn("Glass Puzzle", body)
+        self.assertIn("no-store", hdrs.get("Cache-Control", "").lower())
+
+        # 2. Multi-app opening & multi-task classification + concurrent execution
+        c_apps = classify_chat_command("open youtube and whatsapp")
+        self.assertEqual(c_apps["tool_id"], "artemis_open_multiple_apps")
+        self.assertEqual(c_apps["params"]["apps"], ["youtube", "whatsapp"])
+
+        c_multi = classify_chat_command("study progress and repo status")
+        self.assertEqual(c_multi["tool_id"], "multi_task")
+        st, _, mt_raw = self._req("/api/tools/run", "POST", {"tool_id": "multi_task", "params": c_multi["params"]}, headers=auth)
+        self.assertEqual(st, 200)
+        mt_out = json.loads(mt_raw)["output"]
+        self.assertEqual(mt_out["count"], 2)
+
+        with patch("backend.automation.list_installed_packages", return_value={"ok": True, "packages": ["com.google.android.youtube", "com.whatsapp"]}), \
+             patch("backend.automation._run_am_start", return_value={"ok": False, "exit_code": 1, "stdout": "", "stderr": "bal"}):
+            st, _, ma_raw = self._req("/api/tools/run", "POST", {"tool_id": "artemis_open_multiple_apps", "params": {"apps": ["youtube", "whatsapp"]}}, headers=auth)
+        self.assertEqual(st, 200)
+        actions = json.loads(ma_raw)["output"]["actions"]
+        self.assertEqual(len(actions), 2)
+        self.assertTrue(all(a["launch_intent_url"].startswith("intent:") for a in actions))
+
+        # 3. Custom working agents CRUD + Swarm multi-agent execution
+        st, _, cag_raw = self._req("/api/agents", "POST", {"name": "CoderBot", "role": "UI Engineer", "system_prompt": "Write clean HTML/JS."}, headers=auth)
+        self.assertEqual(st, 201)
+        ag_obj = json.loads(cag_raw)["agent"]
+
+        st, _, lag_raw = self._req("/api/agents", headers=auth)
+        self.assertEqual(st, 200)
+        agent_ids = [a["id"] for a in json.loads(lag_raw)["agents"]]
+        self.assertIn("swarm", agent_ids)
+        self.assertIn(ag_obj["id"], agent_ids)
+
+        self.assertEqual(classify_chat_command("create agent Designer: Glass UI specialist")["tool_id"], "create_agent")
+        self.assertEqual(classify_chat_command("use multiple agents to optimize study schedule")["tool_id"], "multi_agent_work")
+
+        with patch("backend.multi_agent._select_ready_provider", return_value={"provider": {"id": "gemini", "kind": "gemini", "name": "Gemini"}, "api_key": "k", "model": "gemini-4-hydrogen"}), \
+             patch("backend.multi_agent.stream_provider_chat", side_effect=lambda **kw: iter([{"type": "delta", "text": "Worker done"}, {"type": "done", "text": "Worker done"}])):
+            sw = run_multi_agent_work("Plan study schedule", self.ctx["db"], self.ctx["secret_store"], [self.ws])
+        self.assertTrue(sw["ok"])
+        self.assertEqual(len(sw["workers"]), 3)
+
+        st, _, _ = self._req(f"/api/agents/{ag_obj['id']}", "DELETE", headers=auth)
+        self.assertEqual(st, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

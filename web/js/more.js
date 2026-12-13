@@ -603,13 +603,53 @@ export async function refreshAgentsAndTools() {
           await refreshAgentsAndTools();
           toast(`${ag.name} active`);
         });
-        body.append(
-          el("p", { className: "small muted", textContent: ag.description }),
-          useBtn,
-        );
+        const items = [el("p", { className: "small muted", textContent: ag.description }), useBtn];
+        if (ag.is_custom) {
+          const delAgBtn = el("button", { className: "btn-soft", style: { marginTop: "10px", width: "100%", color: "var(--bad)" }, textContent: "Delete Custom Agent" });
+          delAgBtn.addEventListener("click", async () => {
+            await apiJson(`/api/agents/${encodeURIComponent(ag.id)}`, { method: "DELETE" });
+            closeInspector();
+            await refreshAgentsAndTools();
+            toast(`Deleted ${ag.name}`);
+          });
+          items.push(delAgBtn);
+        }
+        body.append(...items);
       });
     });
     grid.appendChild(card);
+  });
+}
+
+function openCreateAgentInspector() {
+  openInspector("Create Working Agent", (body) => {
+    const nameInp = el("input", { className: "text-input", type: "text", placeholder: "e.g. Coder Agent or Study Coach" });
+    const roleInp = el("input", { className: "text-input", type: "text", placeholder: "e.g. Full-Stack UI Builder" });
+    const promptInp = el("textarea", {
+      className: "text-input",
+      rows: "3",
+      placeholder: "Describe how this agent works and what specialty it handles…",
+    });
+    const saveBtn = el("button", { className: "btn-primary", textContent: "Create Working Agent" });
+    saveBtn.addEventListener("click", async () => {
+      if (!nameInp.value.trim()) {
+        toast("Enter an agent name");
+        return;
+      }
+      await apiJson("/api/agents", {
+        method: "POST",
+        body: { name: nameInp.value.trim(), role: roleInp.value.trim() || "Specialist Worker", system_prompt: promptInp.value.trim() },
+      });
+      closeInspector();
+      await refreshAgentsAndTools();
+      toast(`Created ${nameInp.value.trim()}`);
+    });
+    body.append(
+      makeField("Agent Name", nameInp),
+      makeField("Role / Specialty", roleInp),
+      makeField("Working Instructions", promptInp),
+      saveBtn,
+    );
   });
 }
 
@@ -665,6 +705,8 @@ export async function initMore(initialSettings) {
     toast("Device telemetry refreshed");
   });
 
+  const addAgentEl = document.getElementById("addAgentBtn");
+  if (addAgentEl) addAgentEl.addEventListener("click", openCreateAgentInspector);
   document.getElementById("addMcpServerBtn").addEventListener("click", openAddMcpInspector);
   document.getElementById("openApiSettingsBtn").addEventListener("click", openProvidersAndSearchInspector);
   document.getElementById("openVoiceSettingsBtn").addEventListener("click", openVoiceSettingsInspector);

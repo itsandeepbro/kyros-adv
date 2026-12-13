@@ -196,6 +196,16 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
     tools_cache_json TEXT NOT NULL DEFAULT '[]',
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS custom_agents (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    badge TEXT NOT NULL DEFAULT 'AG',
+    role TEXT NOT NULL DEFAULT 'Specialist Worker',
+    system_prompt TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
 """
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
@@ -1256,6 +1266,35 @@ class KyrosDatabase:
     def delete_mcp_server(self, server_id: str) -> bool:
         with self.connect() as conn:
             cur = conn.execute("DELETE FROM mcp_servers WHERE id = ?", (server_id,))
+            return cur.rowcount > 0
+
+    def list_custom_agents(self) -> List[Dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM custom_agents ORDER BY created_at DESC").fetchall()
+            return [dict(r) for r in rows]
+
+    def get_custom_agent(self, agent_id: str) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM custom_agents WHERE id = ?", (agent_id,)).fetchone()
+            return dict(row) if row else None
+
+    def create_custom_agent(self, name: str, role: str = "Specialist Worker", system_prompt: str = "", badge: str = "") -> Dict[str, Any]:
+        aid = make_id("agent")
+        clean_name = (name or "").strip()[:48] or "Worker Agent"
+        clean_badge = (badge or "".join(w[0].upper() for w in clean_name.split()[:2]) or "AG")[:3]
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO custom_agents(id, name, badge, role, system_prompt, enabled, created_at)
+                VALUES(?, ?, ?, ?, ?, 1, ?)
+                """,
+                (aid, clean_name, clean_badge, (role or "Specialist Worker").strip()[:80], (system_prompt or "").strip()[:2000], now_iso()),
+            )
+        return self.get_custom_agent(aid)  # type: ignore[return-value]
+
+    def delete_custom_agent(self, agent_id: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM custom_agents WHERE id = ?", (agent_id,))
             return cur.rowcount > 0
 
     def export_backup_json(self) -> str:

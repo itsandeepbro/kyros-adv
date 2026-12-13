@@ -157,23 +157,37 @@ function appendMetaBlocks(el, meta = {}) {
   // Remove previous copy/meta blocks on re-render
   el.querySelectorAll(".sources-box,.term-out,.copy").forEach((n) => n.remove());
 
+  const actions = Array.isArray(meta.tool_result?.output?.actions) ? meta.tool_result.output.actions : [];
   const openUrl = meta.tool_result?.output?.open_url || meta.needle_result?.results?.[0]?.output?.open_url;
   const intentUrl = meta.tool_result?.output?.launch_intent_url || meta.needle_result?.results?.[0]?.output?.launch_intent_url;
-  const launchHref = openUrl || intentUrl;
-  if (launchHref) {
-    const a = document.createElement("a");
-    a.className = "btn-soft";
-    a.style.display = "inline-block";
-    a.style.marginTop = "8px";
-    a.style.textDecoration = "none";
-    a.href = launchHref;
-    if (openUrl) {
-      a.target = "_blank";
-      a.rel = "noopener noreferrer";
-    }
-    const appLabel = meta.tool_result?.output?.app || meta.needle_result?.results?.[0]?.output?.package;
-    a.textContent = openUrl ? `↗ Open ${openUrl}` : `↗ Launch ${appLabel || "App"}`;
-    el.appendChild(a);
+  const launchItems = actions.length
+    ? actions.filter((x) => x.open_url || x.launch_intent_url)
+    : ((openUrl || intentUrl) ? [{
+        app: meta.tool_result?.output?.app || meta.needle_result?.results?.[0]?.output?.package || "App",
+        open_url: openUrl || "",
+        launch_intent_url: intentUrl || "",
+      }] : []);
+
+  if (launchItems.length) {
+    const btnRow = document.createElement("div");
+    btnRow.className = "sources-box";
+    btnRow.style.display = "flex";
+    btnRow.style.flexWrap = "wrap";
+    btnRow.style.gap = "8px";
+    launchItems.forEach((item) => {
+      const a = document.createElement("a");
+      a.className = "btn-soft";
+      a.style.display = "inline-block";
+      a.style.textDecoration = "none";
+      a.href = item.open_url || item.launch_intent_url;
+      if (item.open_url) {
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+      }
+      a.textContent = item.open_url && !item.app ? `↗ Open ${item.open_url}` : `↗ Launch ${item.app || "App"}`;
+      btnRow.appendChild(a);
+    });
+    el.appendChild(btnRow);
   }
 
   const sources = Array.isArray(meta.sources) ? meta.sources : [];
@@ -374,11 +388,13 @@ export async function sendMessage(rawText, opts = {}) {
           if (!aiBubble) aiBubble = createBubble("ai", "");
           const isNeedle = d.tool === "needle3";
           appendMetaBlocks(aiBubble.el, isNeedle ? { needle_result: d.result } : { tool_result: d.result });
-          const openUrl = d.result?.output?.open_url || d.result?.results?.[0]?.output?.open_url;
-          const intentUrl = d.result?.output?.launch_intent_url || d.result?.results?.[0]?.output?.launch_intent_url;
+          const actions = Array.isArray(d.result?.output?.actions) ? d.result.output.actions : [];
+          const firstAction = actions.find((x) => x.open_url || x.launch_intent_url);
+          const openUrl = firstAction?.open_url || d.result?.output?.open_url || d.result?.results?.[0]?.output?.open_url;
+          const intentUrl = firstAction?.launch_intent_url || d.result?.output?.launch_intent_url || d.result?.results?.[0]?.output?.launch_intent_url;
           if (openUrl) {
             try { window.open(openUrl, "_blank", "noopener"); } catch {}
-          } else if (intentUrl) {
+          } else if (intentUrl && actions.length <= 1) {
             try { window.location.href = intentUrl; } catch {}
           }
         },
@@ -407,6 +423,7 @@ export async function sendMessage(rawText, opts = {}) {
           const finalText = d.text || accumulated;
           if (!finalResult.error) finalResult = { text: finalText, error: "" };
           if (aiBubble) {
+            renderFormattedText(aiBubble.body, finalText);
             appendMetaBlocks(aiBubble.el, d);
             speakIfEnabled(finalText, opts.suppressAutoSpeak);
           }

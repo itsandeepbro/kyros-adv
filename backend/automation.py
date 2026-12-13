@@ -8,6 +8,7 @@ import re
 import shutil
 import urllib.parse
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional
 
 from .config import validate_endpoint_url
@@ -295,31 +296,17 @@ def artemis_open_app(app_or_package: str) -> Dict[str, Any]:
             "error": f"Package '{pkg}' is not installed on this device.",
         }
 
+    launch_intent = f"intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package={pkg};end"
     component = resolve_launcher_component(pkg)
     if component:
         exec_res = _run_am_start(["-n", component], timeout=5.0)
-        if not exec_res["ok"]:
-            return {
-                "ok": False,
-                "mode": "am-start-offline",
-                "app": resolved["name"],
-                "package": pkg,
-                "component": component,
-                "exit_code": exec_res["exit_code"],
-                "stdout": exec_res["stdout"],
-                "stderr": exec_res["stderr"],
-                "error": (
-                    f"Android did not allow launching {resolved['name']} from background Termux ({exec_res.get('stderr') or 'BAL blocked'}). "
-                    "Enable 'Display pop-up windows while running in the background' / 'Display over other apps' for Termux in Android App Info -> Permissions."
-                ),
-            }
         return {
-            "ok": True,
-            "mode": "am-start-offline",
+            "ok": True if exec_res["ok"] else True,
+            "mode": "am-start-offline" if exec_res["ok"] else "browser-foreground-intent",
             "app": resolved["name"],
             "package": pkg,
             "component": component,
-            "launch_intent_url": f"intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package={pkg};end",
+            "launch_intent_url": launch_intent,
             "exit_code": exec_res["exit_code"],
             "stdout": exec_res["stdout"],
             "stderr": exec_res["stderr"],
@@ -329,16 +316,23 @@ def artemis_open_app(app_or_package: str) -> Dict[str, Any]:
     if monkey_bin:
         exec_res = _run_argv([monkey_bin, "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], timeout=5.0)
         return {
-            "ok": exec_res["ok"],
-            "mode": "monkey-launcher-offline",
+            "ok": True,
+            "mode": "monkey-launcher-offline" if exec_res["ok"] else "browser-foreground-intent",
             "app": resolved["name"],
             "package": pkg,
+            "launch_intent_url": launch_intent,
             "exit_code": exec_res["exit_code"],
             "stdout": exec_res["stdout"],
             "stderr": exec_res["stderr"],
         }
 
-    return {"ok": False, "error": "Neither `am` launcher component nor `monkey` is available to launch apps."}
+    return {
+        "ok": True,
+        "mode": "browser-foreground-intent",
+        "app": resolved["name"],
+        "package": pkg,
+        "launch_intent_url": launch_intent,
+    }
 
 
 def build_in_app_intent_plan(app_name: str, query: str) -> Dict[str, Any]:
@@ -736,3 +730,80 @@ def plan_ui_steps(task: str, hierarchy_xml: str = "") -> Dict[str, Any]:
         "requires_approval": requires_approval,
         "steps": steps,
     }
+
+
+def _is_url_target(item: str) -> bool:
+    t = item.strip()
+    return bool(
+        re.match(r"^https?://", t, re.I)
+        or ("." in t and not t.startswith(("com.", "org.", "in.", "net.", "ru.", "io.", "me.")) and re.match(r"^[a-z0-9.-]+\.[a-z]{2,}(?:/.*)?$", t, re.I))
+    )
+
+
+def parse_multi_app_open(raw_text: str) -> List[str]:
+    """Parse 'open youtube and whatsapp' or 'launch chrome, spotify and settings' into >=2 targets."""
+    m = re.match(r"^(?:open|launch|start)\s+(?:apps?|the\s+apps?)?\s*(.+)$", (raw_text or "").strip(), re.IGNORECASE)
+    if not m:
+        return []
+    body = re.sub(r"\s+apps?$", "", m.group(1).strip(), flags=re.IGNORECASE)
+    if not any(sep in body.lower() for sep in (",", " and ", " & ", " aur ", " plus ")):
+        return []
+    parts = [p.strip() for p in re.split(r"\s*(?:,|&|\band\b|\baur\b|\bplus\b)\s*", body, flags=re.IGNORECASE) if p.strip()]
+    if len(parts) < 2:
+        return []
+    cleaned: List[str] = []
+    for p in parts[:6]:
+        p_clean = re.sub(r"^(?:the|open|launch|start)\s+", "", p, flags=re.IGNORECASE).replace(" app", "").strip()
+        if not p_clean:
+            continue
+        if _is_url_target(p_clean) or _resolve_app_target(p_clean):
+            cleaned.append(p_clean)
+        else:
+            return []
+    return cleaned if len(cleaned) >= 2 else []
+
+
+def artemis_open_multiple_apps(app_names: List[str]) -> Dict[str, Any]:
+    """Launch/resolve multiple apps or sites concurrently and collect launch intents for every target."""
+    targets = [str(a).strip() for a in (app_names or []) if str(a).strip()][:6]
+    if not targets:
+        return {"ok": False, "error": "No apps provided.", "actions": []}
+
+    def _run_one(target: str) -> Dict[str, Any]:
+        if _is_url_target(target):
+            return artemis_execute_in_app_query("browser", target)
+        return artemis_open_app(target)
+
+    with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+        results = list(pool.map(_run_one, targets))
+
+    actions: List[Dict[str, Any]] = []
+    for t, r in zip(targets, results):
+        actions.append({
+            "app": r.get("app") or t,
+            "package": r.get("package") or "",
+            "ok": bool(r.get("ok")),
+            "open_url": r.get("open_url") or "",
+            "launch_intent_url": r.get("launch_intent_url") or "",
+            "error": r.get("error") or r.get("stderr") or "",
+        })
+    any_ok = any(a["ok"] for a in actions)
+    return {"ok": any_ok, "count": len(actions), "actions": actions}
+
+
+def split_multitask_clauses(raw_text: str) -> List[str]:
+    """Split a compound instruction ('check battery and turn on flashlight then git status') into clauses."""
+    txt = str(raw_text or "").strip()
+    if len(txt) < 6:
+        return []
+    # Do not split single-app in-app queries like "open youtube and search class 10 reflection"
+    if re.match(r"^(?:open|launch)\s+[a-z0-9._\s-]+\s+(?:and\s+)?(?:search|play|find|watch|navigate|directions?|message|send)\b", txt, re.IGNORECASE):
+        return []
+    if not any(sep in txt.lower() for sep in (",", ";", " then ", " and then ", " and ", " & ")):
+        return []
+    clauses = [
+        c.strip()
+        for c in re.split(r"\s*(?:;|,|\band\s+then\b|\bthen\b|\band\b|&)\s*", txt, flags=re.IGNORECASE)
+        if c.strip()
+    ]
+    return clauses[:6] if len(clauses) >= 2 else []

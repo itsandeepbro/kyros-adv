@@ -42,6 +42,7 @@ from .config import (
     redact_secrets,
     validate_endpoint_url,
 )
+from .creations import creations_root, extract_and_save_creation, get_latest_creation_context
 from .database import KyrosDatabase
 from .mcp_client import mcp_sync_tools, validate_stdio_command
 from .providers import (
@@ -273,6 +274,30 @@ class KyrosHandler(BaseHTTPRequestHandler):
         return True
 
     def _serve_static(self, raw_path: str) -> None:
+        if raw_path.startswith("/creations/"):
+            rel_c = raw_path[len("/creations/"):].lstrip("/")
+            c_root = creations_root(self.cfg.data_dir).resolve()
+            candidate = (c_root / rel_c).resolve()
+            try:
+                candidate.relative_to(c_root)
+            except ValueError:
+                self._error(403, "Forbidden")
+                return
+            if not candidate.is_file():
+                self._error(404, "Not found")
+                return
+            data = candidate.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.send_header("Pragma", "no-cache")
+            self._send_security_headers()
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+            return
+
         rel = raw_path.lstrip("/") or "index.html"
         candidate = (self.cfg.web_dir / rel).resolve()
         try:
@@ -296,7 +321,8 @@ class KyrosHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
         self._send_security_headers()
         self.end_headers()
         if self.command != "HEAD":
@@ -951,8 +977,32 @@ class KyrosHandler(BaseHTTPRequestHandler):
                 return
 
         # ---- Agents, Models, Tools, Approvals, Termux ----
-        if path == "/api/agents" and method == "GET":
-            self._json({"ok": True, "agents": get_agents_catalog(self.secret_store, db=db)})
+        if path == "/api/agents":
+            if method == "GET":
+                self._json({"ok": True, "agents": get_agents_catalog(self.secret_store, db=db)})
+                return
+            if method == "POST":
+                name = str(body.get("name") or "").strip()
+                role = str(body.get("role") or "Specialist Worker").strip()
+                prompt = str(body.get("system_prompt") or body.get("description") or "").strip()
+                if not name:
+                    self._error(400, "Agent name is required.")
+                    return
+                created = db.create_custom_agent(name=name, role=role, system_prompt=prompt, badge=str(body.get("badge") or ""))
+                db.log_audit("agents", "create", created["name"], "ok")
+                self._json({"ok": True, "agent": created}, status=201)
+                return
+
+        m_ag = re.fullmatch(r"/api/agents/([^/]+)", path)
+        if m_ag and method == "DELETE":
+            aid = urllib.parse.unquote(m_ag.group(1))
+            if db.delete_custom_agent(aid):
+                if db.get_all_settings().get("active_agent") == aid:
+                    db.set_setting("active_agent", "maya")
+                db.log_audit("agents", "delete", aid, "ok")
+                self._json({"ok": True})
+            else:
+                self._error(404, "Custom agent not found (built-in agents cannot be deleted).")
             return
 
         if path == "/api/models" and method == "GET":
@@ -1294,7 +1344,8 @@ class KyrosHandler(BaseHTTPRequestHandler):
             return
 
         # 1b. Confidence-gated Needle 3 offline device-control routing (127.0.0.1:8085)
-        if not research_mode and not is_research_cmd:
+        is_creative_or_chat = bool(re.search(r"\b(?:make|build|create|write|design|refine|improve|puzzle|game|website|html|css|explain)\b", lower_msg))
+        if not research_mode and not is_research_cmd and not is_creative_or_chat:
             needle_res = _call_needle_router(
                 prompt=message,
                 execute=True,
@@ -1302,24 +1353,38 @@ class KyrosHandler(BaseHTTPRequestHandler):
                 protected_tools=["send_sms", "make_phone_call"],
             )
             if needle_res and needle_res.get("ok") and needle_res.get("routed") == "needle":
-                if needle_res.get("requires_approval"):
-                    blocked = ", ".join(needle_res.get("blocked_tools") or ["device_action"])
-                    appr = self.db.create_approval(
-                        "needle_device_action",
-                        f"Execute Needle 3 action ({blocked})",
-                        f"Runs external communication tool(s): {blocked} for prompt: {message[:120]}",
-                        {"prompt": message, "confidence_threshold": 0.45},
-                    )
-                    note = f"Approval required before executing `{appr['action']}`: {appr['consequence']}"
-                    self.db.add_message(conv_id, "assistant", note, model_used="approval-gate", meta={"approval_id": appr["id"]})
-                    self._sse_emit("approval", {"conversation_id": conv_id, "approval": appr, "message": note})
-                    self._sse_emit("done", {"conversation_id": conv_id, "text": note, "model": "approval-gate", "sources": []})
+                # If Needle misrouted a non-allowlisted command or non-app phrase, fall through to AI
+                first_err = str(((needle_res.get("results") or [{}])[0].get("output") or {}).get("error") or "")
+                misrouted = "not in safe antigem allowlist" in first_err.lower() or "could not resolve app package" in first_err.lower()
+                if not misrouted:
+                    if needle_res.get("requires_approval"):
+                        blocked = ", ".join(needle_res.get("blocked_tools") or ["device_action"])
+                        appr = self.db.create_approval(
+                            "needle_device_action",
+                            f"Execute Needle 3 action ({blocked})",
+                            f"Runs external communication tool(s): {blocked} for prompt: {message[:120]}",
+                            {"prompt": message, "confidence_threshold": 0.45},
+                        )
+                        note = f"Approval required before executing `{appr['action']}`: {appr['consequence']}"
+                        self.db.add_message(conv_id, "assistant", note, model_used="approval-gate", meta={"approval_id": appr["id"]})
+                        self._sse_emit("approval", {"conversation_id": conv_id, "approval": appr, "message": note})
+                        self._sse_emit("done", {"conversation_id": conv_id, "text": note, "model": "approval-gate", "sources": []})
+                        return
+                    summary_text = _format_needle_reply(needle_res)
+                    self.db.add_message(conv_id, "assistant", summary_text, model_used="needle3:device-action", meta={"needle_result": needle_res})
+                    self._sse_emit("tool", {"tool": "needle3", "result": needle_res})
+                    self._sse_emit("delta", {"text": summary_text})
+                    self._sse_emit("done", {"conversation_id": conv_id, "text": summary_text, "model": "needle3:device-action", "sources": []})
                     return
-                summary_text = _format_needle_reply(needle_res)
-                self.db.add_message(conv_id, "assistant", summary_text, model_used="needle3:device-action", meta={"needle_result": needle_res})
-                self._sse_emit("tool", {"tool": "needle3", "result": needle_res})
+
+        # 1c. Swarm multi-agent team execution when active_agent == "swarm"
+        if agent_id == "swarm" and not is_research_cmd:
+            swarm_res = invoke_tool("multi_agent_work", {"goal": message}, self.db, self.secret_store, self.roots)
+            if swarm_res.get("ok"):
+                summary_text = _format_tool_reply("multi_agent_work", swarm_res)
+                self.db.add_message(conv_id, "assistant", summary_text, model_used="agent:swarm", meta={"tool_result": swarm_res})
                 self._sse_emit("delta", {"text": summary_text})
-                self._sse_emit("done", {"conversation_id": conv_id, "text": summary_text, "model": "needle3:device-action", "sources": []})
+                self._sse_emit("done", {"conversation_id": conv_id, "text": summary_text, "model": "agent:swarm", "sources": []})
                 return
 
         # 2. Build context-aware system prompt (for both offline LFM2.5-230M and cloud models)
@@ -1338,7 +1403,17 @@ class KyrosHandler(BaseHTTPRequestHandler):
             persona,
             f"Current local time: {now_local}. Termux/Android device RAM free: {ram_avail_gb}/{ram_tot_gb}, storage free: {disk_avail_gb}.",
             "You have access to Termux & Needle/Artemis tools (`open <app>`, `search <query> on <app>`, `device info`, `battery`, `study progress`, `text hierarchy`, `git status`, `ls`, `read file <path>`). Never fabricate device data, file contents, or web sources.",
+            "When the user asks you to make, create, build, refine, or run an interactive web app, game, or UI, output ONE complete self-contained HTML file (`<!DOCTYPE html>...</html>` with inline CSS and JS) inside a single ```html code block starting with `<!-- kyros-app: name.html -->`. KYROS will save and run it live automatically.",
         ]
+        custom_ag = self.db.get_custom_agent(agent_id)
+        if custom_ag:
+            sys_parts.append(
+                f"Active Custom Worker Agent '{custom_ag['name']}' ({custom_ag.get('role', 'Specialist')}): "
+                f"{custom_ag.get('system_prompt', '')}"
+            )
+        refine_ctx = get_latest_creation_context(self.cfg.data_dir, message)
+        if refine_ctx:
+            sys_parts.append(refine_ctx)
         if conv.get("project_name"):
             sys_parts.append(f"Active project: {conv['project_name']}.")
             if conv.get("project_workspace"):
@@ -1405,13 +1480,19 @@ class KyrosHandler(BaseHTTPRequestHandler):
                     return emitted_any, str(ev["error"])
                 elif etype == "done":
                     final_txt = f"{prefix_notice}{ev['text']}" if prefix_notice else ev["text"]
-                    meta_out = {
+                    meta_out: Dict[str, Any] = {
                         "sources": ev.get("sources") or [],
                         "queries": ev.get("queries") or [],
                         "research_status": ev.get("research_status") or "none",
                     }
+                    saved_app = extract_and_save_creation(self.cfg.data_dir, final_txt, message)
+                    if saved_app and saved_app.get("saved"):
+                        final_txt = saved_app["clean_reply"]
+                        tool_out = {"output": {"open_url": saved_app["url"], "app": saved_app["filename"]}}
+                        meta_out["tool_result"] = tool_out
+                        self._sse_emit("tool", {"tool": "creation_runner", "result": tool_out})
                     self.db.add_message(conv_id, "assistant", final_txt, model_used=ev.get("model") or target_model, meta=meta_out)
-                    self._sse_emit("done", {"conversation_id": conv_id, **ev, "text": final_txt})
+                    self._sse_emit("done", {"conversation_id": conv_id, **ev, "text": final_txt, **({"tool_result": meta_out["tool_result"]} if "tool_result" in meta_out else {})})
                     return True, None
             return emitted_any, None
 
@@ -1500,6 +1581,30 @@ def _format_tool_reply(tool_id: str, tool_res: Dict[str, Any]) -> str:
         )
     if tool_id == "artemis_open_app" and isinstance(out, dict):
         return f"Artemis launched {out.get('app') or out.get('package')} ({out.get('package')}) offline."
+    if tool_id == "artemis_open_multiple_apps" and isinstance(out, dict):
+        actions = out.get("actions") or []
+        lines = [f"Prepared **{len(actions)} app(s)** for launch:"]
+        for a in actions:
+            status = "Ready/Launched" if a.get("ok") else (a.get("error") or "Tap button below")
+            lines.append(f"- **{a.get('app')}**: {status}")
+        return "\n".join(lines)
+    if tool_id == "multi_task" and isinstance(out, dict):
+        steps = out.get("steps") or []
+        lines = [f"Executed **{len(steps)} parallel tasks**:"]
+        for i, sr in enumerate(steps, start=1):
+            tid = sr.get("tool_id") or ""
+            txt = _format_tool_reply(tid, sr) if tid else (sr.get("error") or "Completed")
+            lines.append(f"{i}. **{sr.get('clause')}**: {txt}")
+        return "\n".join(lines)
+    if tool_id == "create_agent" and isinstance(out, dict):
+        ag = out.get("agent") or {}
+        return f"Created working agent **{ag.get('name')}** (`{ag.get('role')}`): {ag.get('system_prompt')}"
+    if tool_id == "multi_agent_work" and isinstance(out, dict):
+        workers = out.get("workers") or []
+        lines = [f"**Multi-Agent Team** (`{out.get('model_used', 'local')}` · {len(workers)} active workers):"]
+        for w in workers:
+            lines.append(f"\n**{w.get('name')}** ({w.get('role')}):\n{w.get('output')}")
+        return "\n".join(lines)
     if tool_id == "artemis_in_app_query" and isinstance(out, dict):
         return f"Artemis opened {out.get('app')} with in-app query ({out.get('uri') or out.get('intent_action')})."
     if tool_id == "artemis_installed_apps" and isinstance(out, dict):

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"/>
 <meta name="theme-color" content="#0b0d10"/>
 <title>KYROS — Liquid Glass</title>
-<link rel="stylesheet" href="/css/liquid-glass.css"/>
+<link rel="stylesheet" href="/css/liquid-glass.css?v=2"/>
 </head>
 <body>
 <div class="atmosphere" aria-hidden="true"><div class="halo" id="halo"></div></div>
@@ -285,7 +285,10 @@
     </div>
     <div class="list-card glass" id="mcpServersList" style="margin-top:0"></div>
 
-    <div class="section-title">Agents</div>
+    <div class="section-title">
+      <span>Agents</span>
+      <button class="btn-soft" id="addAgentBtn" style="padding:5px 11px;font-size:11px">+ New Agent</button>
+    </div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px" id="agentGrid"></div>
 
     <div class="section-title">Settings &amp; Permissions</div>
@@ -372,6 +375,6 @@
 </div>
 
 <div class="toast" id="toast" role="status"></div>
-<script type="module" src="/js/main.js"></script>
+<script type="module" src="/js/main.js?v=2"></script>
 </body>
 </html>
