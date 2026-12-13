@@ -21,6 +21,14 @@ from .config import SecretStore
 from .database import KyrosDatabase
 from .mcp_client import mcp_call_tool
 from .providers import has_any_ready_provider
+from .repo_yt_tools import (
+    commit_and_push_repo,
+    get_repo_status,
+    yt_diagnose_stall,
+    yt_generate_viral_clips,
+    yt_list_stats,
+    yt_log_video,
+)
 from .termux_bridge import (
     execute_allowlisted_command,
     get_device_telemetry,
@@ -463,6 +471,49 @@ def invoke_tool(
         res = artemis_torch(enabled)
         return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "") or res.get("stderr", "")}
 
+    # --- Repo & YouTube / Viral Clipper Management ---
+    if tool_id == "repo_status":
+        res = get_repo_status()
+        return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "")}
+
+    if tool_id == "repo_commit_push":
+        res = commit_and_push_repo(
+            message=str(params.get("message") or ""),
+            remotes=params.get("remotes"),
+            push=bool(params.get("push", False)),
+        )
+        db.log_audit("repo", "commit_push", str(res.get("commit_detail") or "")[:80], "ok" if res.get("ok") else "error")
+        return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "")}
+
+    if tool_id == "yt_stats":
+        return {"ok": True, "tool": tool_id, "output": yt_list_stats(db.db_path)}
+
+    if tool_id == "yt_log_video":
+        res = yt_log_video(
+            db.db_path,
+            channel_name=str(params.get("channel") or "Main Channel"),
+            title=str(params.get("title") or ""),
+            views=int(params.get("views") or 0),
+            impressions=int(params.get("impressions") or 0),
+            ctr_percent=float(params.get("ctr") or 0.0),
+            avg_retention_percent=float(params.get("retention") or 0.0),
+            duration_sec=int(params.get("duration_sec") or 60),
+        )
+        return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "")}
+
+    if tool_id == "yt_diagnose_stall":
+        res = yt_diagnose_stall(db.db_path, channel_name=str(params.get("channel") or ""))
+        return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "")}
+
+    if tool_id == "yt_viral_clipper":
+        res = yt_generate_viral_clips(
+            topic_or_source=str(params.get("topic") or "your video"),
+            source_file=str(params.get("source_file") or "input.mp4"),
+            start=str(params.get("start") or "00:00:15"),
+            end=str(params.get("end") or "00:00:45"),
+        )
+        return {"ok": True, "tool": tool_id, "output": res}
+
     # --- Custom MCP Server Tool ---
     if tool_id.startswith("mcp:"):
         parts = tool_id.split(":", 2)
@@ -561,7 +612,45 @@ def classify_chat_command(raw_text: str) -> Optional[Dict[str, Any]]:
         return {"type": "tool", "tool_id": "termux_battery", "params": {}}
 
     if re.match(r"^(?:git\s+status|repo\s+status)$", lower):
-        return {"type": "tool", "tool_id": "git_status", "params": {"path": "."}}
+        return {"type": "tool", "tool_id": "repo_status", "params": {}}
+
+    m_push = re.match(r"^(?:commit\s+(?:and\s+)?push|push\s+(?:repo|to\s+github|changes)|commit\s+changes)(?:\s*[:\-]\s*(.+))?$", text, re.IGNORECASE)
+    if m_push:
+        msg = (m_push.group(1) or "").strip()
+        want_push = "push" in lower
+        return {"type": "tool", "tool_id": "repo_commit_push", "params": {"message": msg, "push": want_push, "remotes": ["origin", "adv"]}}
+
+    if re.match(r"^(?:yt|youtube|channel)\s+stats$", lower):
+        return {"type": "tool", "tool_id": "yt_stats", "params": {}}
+
+    if re.search(r"(?:kyu\s+views?\s+ruk|views?\s+kyu\s+ruk|why\s+views?\s+stop|diagnose\s+yt|yt\s+views?\s+(?:down|stalled?))", lower):
+        return {"type": "tool", "tool_id": "yt_diagnose_stall", "params": {}}
+
+    m_yt_log = re.match(r"^(?:log|add)\s+(?:yt|youtube)\s+video\s+(.+)$", text, re.IGNORECASE)
+    if m_yt_log:
+        raw_spec = m_yt_log.group(1)
+        title = raw_spec.split("|")[0].strip()
+        views_m = re.search(r"views?\s+(\d+)", raw_spec, re.I)
+        imp_m = re.search(r"impressions?\s+(\d+)", raw_spec, re.I)
+        ctr_m = re.search(r"ctr\s+(\d+(?:\.\d+)?)", raw_spec, re.I)
+        ret_m = re.search(r"retention\s+(\d+(?:\.\d+)?)", raw_spec, re.I)
+        ch_m = re.search(r"channel\s+([^|]+)", raw_spec, re.I)
+        return {
+            "type": "tool",
+            "tool_id": "yt_log_video",
+            "params": {
+                "title": title,
+                "channel": ch_m.group(1).strip() if ch_m else "Main Channel",
+                "views": int(views_m.group(1)) if views_m else 0,
+                "impressions": int(imp_m.group(1)) if imp_m else 0,
+                "ctr": float(ctr_m.group(1)) if ctr_m else 0.0,
+                "retention": float(ret_m.group(1)) if ret_m else 0.0,
+            },
+        }
+
+    m_clip = re.match(r"^(?:viral\s+clip(?:s|per)?|generate\s+viral\s+hooks?|ffmpeg\s+clip)\s+(?:for\s+)?(.+)$", text, re.IGNORECASE)
+    if m_clip:
+        return {"type": "tool", "tool_id": "yt_viral_clipper", "params": {"topic": m_clip.group(1).strip()}}
 
     if re.match(r"^(?:git\s+log|recent\s+commits)$", lower):
         return {"type": "tool", "tool_id": "git_log", "params": {"path": ".", "limit": 6}}

@@ -716,6 +716,71 @@ class KyrosV1Tests(unittest.TestCase):
         self.assertTrue(plan["requires_approval"])
         self.assertEqual(len(plan["steps"]), 2)
 
+    def test_stt_diagnostics_and_repo_yt_tools(self):
+        import base64
+        from backend.repo_yt_tools import (
+            get_repo_status,
+            is_safe_git_path,
+            yt_diagnose_stall,
+            yt_generate_viral_clips,
+            yt_log_video,
+        )
+
+        auth = self._pair_cookie()
+
+        # 1. /api/stt returns clear diagnostic message when Termux:API returns empty or Vosk missing
+        with patch("backend.server.run_termux_speech_to_text", return_value={"ok": False, "text": "", "error": "No speech captured by termux-speech-to-text."}):
+            st, _, raw = self._req("/api/stt", "POST", {"timeout": 5}, headers=auth)
+        self.assertEqual(st, 200)
+        res_stt = json.loads(raw)
+        self.assertFalse(res_stt["ok"])
+        self.assertIn("termux-speech-to-text", res_stt["error"].lower())
+
+        fake_b64 = base64.b64encode(b"RIFF....WAVE").decode("ascii")
+        with patch("backend.termux_bridge._find_vosk_model_dir", return_value=None):
+            st, _, raw = self._req("/api/stt", "POST", {"audio_base64": fake_b64, "mime_type": "audio/wav"}, headers=auth)
+        self.assertEqual(st, 200)
+        self.assertIn("vosk", json.loads(raw)["error"].lower())
+
+        # 2. Git repo safety guardrails & status
+        self.assertTrue(is_safe_git_path("backend/server.py"))
+        self.assertFalse(is_safe_git_path(".env"))
+        self.assertFalse(is_safe_git_path("data/kyros_v1.db"))
+        self.assertFalse(is_safe_git_path("projects/kyros-liquid-glass/index.html"))
+        self.assertFalse(is_safe_git_path("../kyros-neon-ui/src/App.tsx"))
+
+        repo_st = get_repo_status()
+        self.assertTrue(repo_st["ok"])
+        self.assertTrue(bool(repo_st["branch"]))
+
+        # 3. YT log, stall diagnosis ("kyu views ruka"), and viral clipper
+        logged = yt_log_video(
+            self.cfg.db_path,
+            channel_name="Kyros Tech",
+            title="AI Study Hack",
+            views=180,
+            impressions=6000,
+            ctr_percent=2.8,
+            avg_retention_percent=52.0,
+            duration_sec=45,
+        )
+        self.assertTrue(logged["ok"])
+
+        diag = yt_diagnose_stall(self.cfg.db_path, channel_name="Kyros Tech")
+        self.assertTrue(diag["ok"])
+        self.assertEqual(diag["videos_analyzed"], 1)
+        self.assertTrue(any("CTR" in r or "Retention" in r for r in diag["reasons"]))
+
+        clips = yt_generate_viral_clips("JEE Study Hack", source_file="lecture.mp4")
+        self.assertTrue(clips["ok"])
+        self.assertEqual(len(clips["hooks"]), 3)
+        self.assertIn("ffmpeg", clips["ffmpeg_vertical_clip_cmd"])
+
+        # 4. Natural language routing for YT stall & repo push
+        self.assertEqual(classify_chat_command("kyu views ruka")["tool_id"], "yt_diagnose_stall")
+        self.assertEqual(classify_chat_command("repo status")["tool_id"], "repo_status")
+        self.assertEqual(classify_chat_command("commit and push: test sync")["tool_id"], "repo_commit_push")
+
 
 if __name__ == "__main__":
     unittest.main()

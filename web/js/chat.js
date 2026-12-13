@@ -4,7 +4,7 @@ import { apiJson, streamPost } from "./api.js";
 import { handleServerApproval } from "./approval.js";
 import { goTab, toast } from "./nav.js";
 import { setOrbState } from "./orb.js";
-import { captureVoiceTurn, configureVoice, speakResponse, stopSpeaking, toggleLiveTalk } from "./voice.js";
+import { captureVoiceTurn, configureVoice, recordAudioAndTranscribe, speakResponse, stopSpeaking, toggleLiveTalk } from "./voice.js";
 
 let currentConvId = null;
 let currentProjectId = null;
@@ -467,20 +467,65 @@ async function renderHistorySheet() {
 }
 
 function wirePushToTalk(btn, onText) {
+  let holdTimer = 0;
+  let holdAbort = null;
+  let handledHold = false;
+  let busy = false;
+
+  const setListeningUI = (on) => {
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-pressed", String(on));
+    setOrbState(on ? "listening" : "idle");
+  };
+
+  btn.addEventListener("pointerdown", () => {
+    if (busy) return;
+    handledHold = false;
+    holdTimer = setTimeout(async () => {
+      handledHold = true;
+      busy = true;
+      holdAbort = new AbortController();
+      setListeningUI(true);
+      try {
+        const cap = await recordAudioAndTranscribe({ maxMs: 8000, signal: holdAbort.signal });
+        if (cap.ok && cap.text) await onText(cap.text);
+        else toast("No speech detected");
+      } catch (err) {
+        setOrbState("error");
+        toast(err.message || "Voice capture unavailable");
+      } finally {
+        busy = false;
+        holdAbort = null;
+        setListeningUI(false);
+      }
+    }, 360);
+  });
+
+  const endHold = () => {
+    clearTimeout(holdTimer);
+    if (holdAbort) holdAbort.abort();
+  };
+  btn.addEventListener("pointerup", endHold);
+  btn.addEventListener("pointercancel", endHold);
+
   btn.addEventListener("click", async () => {
-    btn.classList.add("on");
-    btn.setAttribute("aria-pressed", "true");
-    setOrbState("listening");
+    if (handledHold || busy) {
+      handledHold = false;
+      return;
+    }
+    busy = true;
+    setListeningUI(true);
     try {
       const cap = await captureVoiceTurn({ timeoutMs: 12000 });
       if (cap.ok && cap.text) await onText(cap.text);
       else toast("No speech detected");
     } catch (err) {
+      setOrbState("error");
       toast(err.message || "Voice capture unavailable");
+      setTimeout(() => { if (!busy) setOrbState("idle"); }, 1400);
     } finally {
-      btn.classList.remove("on");
-      btn.setAttribute("aria-pressed", "false");
-      setOrbState("idle");
+      busy = false;
+      setListeningUI(false);
     }
   });
 }

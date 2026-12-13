@@ -159,28 +159,110 @@ export function stopSpeaking() {
   }
 }
 
-async function runOfflineStt(timeoutMs) {
-  const res = await apiJson("/api/stt", {
-    method: "POST",
-    body: { client_online: navigator.onLine, timeout: Math.round(timeoutMs / 1000) },
-  });
+async function runOfflineStt(timeoutMs, audioPayload = null) {
+  const body = audioPayload
+    ? { ...audioPayload, client_online: navigator.onLine }
+    : { client_online: navigator.onLine, timeout: Math.round(timeoutMs / 1000) };
+  let res = await apiJson("/api/stt", { method: "POST", body });
+  // If audio blob failed (e.g. no Vosk model in ~/models/), try Termux speech-to-text next
+  if (!res.ok && audioPayload) {
+    res = await apiJson("/api/stt", {
+      method: "POST",
+      body: { client_online: navigator.onLine, timeout: Math.round(timeoutMs / 1000) },
+    });
+  }
   if (!res.ok) {
     throw new Error(res.error || "Offline speech recognition unavailable.");
   }
   return { ok: true, text: res.text || "", engine: res.source || "termux-stt" };
 }
 
-export async function captureVoiceTurn({ onInterim = null, timeoutMs = 15000 } = {}) {
+async function ensureMicPermission() {
+  if (!navigator.mediaDevices?.getUserMedia) return true;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream.getTracks().forEach((t) => t.stop());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function recordAudioAndTranscribe({ maxMs = 6000, signal = null } = {}) {
+  stopSpeaking();
+  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+    return await runOfflineStt(maxMs);
+  }
+  let stream = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    return await runOfflineStt(maxMs);
+  }
+  const mimeType = MediaRecorder.isTypeSupported("audio/webm")
+    ? "audio/webm"
+    : (MediaRecorder.isTypeSupported("audio/ogg") ? "audio/ogg" : "");
+  const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+  const chunks = [];
+
+  return await new Promise((resolve, reject) => {
+    const cleanup = () => {
+      stream.getTracks().forEach((t) => t.stop());
+    };
+    const timer = setTimeout(() => {
+      try { if (rec.state !== "inactive") rec.stop(); } catch {}
+    }, maxMs);
+
+    if (signal) {
+      signal.addEventListener("abort", () => {
+        clearTimeout(timer);
+        try { if (rec.state !== "inactive") rec.stop(); } catch {}
+      }, { once: true });
+    }
+
+    rec.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+    };
+    rec.onerror = async () => {
+      clearTimeout(timer);
+      cleanup();
+      try {
+        resolve(await runOfflineStt(maxMs));
+      } catch (err) {
+        reject(err);
+      }
+    };
+    rec.onstop = async () => {
+      clearTimeout(timer);
+      cleanup();
+      try {
+        const blob = new Blob(chunks, { type: rec.mimeType || "audio/webm" });
+        const buf = await blob.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let bin = "";
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        const b64 = btoa(bin);
+        resolve(await runOfflineStt(maxMs, { audio_base64: b64, mime_type: blob.type || "audio/webm" }));
+      } catch (err) {
+        reject(err);
+      }
+    };
+    rec.start();
+  });
+}
+
+export async function captureVoiceTurn({ onInterim = null, timeoutMs = 12000 } = {}) {
   stopSpeaking();
   const mode = voiceSettings.voice_engine_mode || "auto";
   if (isOfflineSpeechMode()) {
     return await runOfflineStt(timeoutMs);
   }
 
+  const micOk = await ensureMicPermission();
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) {
+  if (!SR || !micOk) {
     if (mode === "browser_only") {
-      throw new Error("Browser SpeechRecognition is unsupported on this browser.");
+      throw new Error(micOk ? "Browser SpeechRecognition is unsupported on this browser." : "Microphone permission denied.");
     }
     return await runOfflineStt(timeoutMs);
   }
@@ -211,7 +293,7 @@ export async function captureVoiceTurn({ onInterim = null, timeoutMs = 15000 } =
 
     rec.onerror = async (e) => {
       if (settled) return;
-      const fallbackErrs = new Set(["network", "not-allowed", "service-not-allowed", "audio-capture"]);
+      const fallbackErrs = new Set(["network", "not-allowed", "service-not-allowed", "audio-capture", "no-speech"]);
       if (fallbackErrs.has(e.error) && mode !== "browser_only") {
         settled = true;
         clearTimeout(timer);
@@ -224,27 +306,39 @@ export async function captureVoiceTurn({ onInterim = null, timeoutMs = 15000 } =
       }
       settled = true;
       clearTimeout(timer);
-      if (e.error === "no-speech" || e.error === "aborted") {
+      if (e.error === "aborted") {
         resolve({ ok: false, text: "", engine: "browser" });
       } else {
         reject(new Error(`Speech recognition error: ${e.error}`));
       }
     };
 
-    rec.onend = () => {
+    rec.onend = async () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       const out = finalBuf.trim();
-      resolve({ ok: Boolean(out), text: out, engine: "browser" });
+      if (out) {
+        resolve({ ok: true, text: out, engine: "browser" });
+        return;
+      }
+      if (mode !== "browser_only") {
+        try {
+          resolve(await runOfflineStt(timeoutMs));
+        } catch (err) {
+          reject(err);
+        }
+        return;
+      }
+      resolve({ ok: false, text: "", engine: "browser" });
     };
 
     try {
       rec.start();
-    } catch (err) {
+    } catch {
       settled = true;
       clearTimeout(timer);
-      reject(err);
+      runOfflineStt(timeoutMs).then(resolve).catch(reject);
     }
   });
 }

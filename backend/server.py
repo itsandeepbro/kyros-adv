@@ -1497,6 +1497,26 @@ def _format_tool_reply(tool_id: str, tool_res: Dict[str, Any]) -> str:
         )
     if tool_id == "artemis_torch" and isinstance(out, dict):
         return f"Flashlight turned {'on' if out.get('enabled') else 'off'} offline."
+    if tool_id == "repo_status" and isinstance(out, dict):
+        commits = "\n".join(out.get("recent_commits") or [])
+        blocked = out.get("blocked_files") or []
+        note = f"\nBlocked secret/DB files: {', '.join(blocked)}" if blocked else ""
+        return f"Repo branch: {out.get('branch')}\n{out.get('status')}\n\nRecent commits:\n{commits}{note}"
+    if tool_id == "repo_commit_push" and isinstance(out, dict):
+        pushes = out.get("push_results") or {}
+        push_lines = [f"- {k}: {'OK' if v.get('ok') else v.get('detail')}" for k, v in pushes.items()]
+        return (
+            f"Branch: {out.get('branch')} | Committed: {out.get('committed')}\n"
+            f"Detail: {out.get('commit_detail')}\n"
+            + ("\n".join(push_lines) if push_lines else "")
+        ).strip()
+    if tool_id == "yt_diagnose_stall" and isinstance(out, dict):
+        reasons = "\n".join(f"- {r}" for r in (out.get("reasons") or []))
+        actions = "\n".join(f"- {a}" for a in (out.get("actions") or []))
+        return f"YT Stall Diagnosis ({out.get('videos_analyzed', 0)} videos):\n{reasons}\n\nNext steps:\n{actions}"
+    if tool_id == "yt_viral_clipper" and isinstance(out, dict):
+        hooks = "\n".join(f"{i+1}. {h}" for i, h in enumerate(out.get("hooks") or []))
+        return f"Viral Hooks for '{out.get('topic')}':\n{hooks}\n\nFFmpeg 9:16 Clip:\n{out.get('ffmpeg_vertical_clip_cmd')}"
     if isinstance(out, dict) and "stdout" in out:
         code = out.get("exit_code")
         stdout = (out.get("stdout") or "").strip() or "(no stdout)"

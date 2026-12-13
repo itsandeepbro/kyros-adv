@@ -235,18 +235,29 @@ def get_tts_engines() -> Dict[str, Any]:
         return {"ok": False, "engines": [], "error": "Invalid JSON from termux-tts-engines."}
 
 
-def run_termux_speech_to_text(timeout: float = 15.0) -> Dict[str, Any]:
+def run_termux_speech_to_text(timeout: float = 12.0) -> Dict[str, Any]:
     """Invoke Android Termux SpeechRecognizer (`termux-speech-to-text`) for offline voice capture."""
     exe = shutil.which("termux-speech-to-text")
     if not exe:
-        return {"ok": False, "text": "", "error": "termux-speech-to-text is not installed in PATH."}
+        return {
+            "ok": False,
+            "text": "",
+            "error": "termux-speech-to-text is not installed in PATH. Install termux-api package and Termux:API Android app.",
+        }
     res = _run_argv([exe], timeout=timeout)
     if not res["ok"]:
-        err = "Speech recognition timed out or cancelled." if res.get("timed_out") else (res.get("stderr") or "Speech recognition failed.")
+        if res.get("timed_out"):
+            err = "termux-speech-to-text timed out. Ensure Termux:API Android app is installed with Microphone permission."
+        else:
+            err = res.get("stderr") or "termux-speech-to-text failed. Check Termux:API app & Microphone permission."
         return {"ok": False, "text": "", "error": err}
     recognized = (res.get("stdout") or "").strip()
     if not recognized:
-        return {"ok": False, "text": "", "error": "No speech captured."}
+        return {
+            "ok": False,
+            "text": "",
+            "error": "No speech captured by termux-speech-to-text. Speak clearly or check Termux:API Microphone permission.",
+        }
     return {"ok": True, "text": recognized, "source": "termux-speech-to-text"}
 
 
@@ -270,10 +281,30 @@ def run_termux_tts_speak(text: str, engine: str = "", pitch: Optional[float] = N
     return {"ok": res["ok"], "source": "termux-tts-speak", "stderr": res.get("stderr", ""), "exit_code": res["exit_code"]}
 
 
+def _find_vosk_model_dir() -> Optional[Path]:
+    env_dir = os.environ.get("KYROS_VOSK_MODEL", "").strip()
+    if env_dir and Path(env_dir).is_dir():
+        return Path(env_dir)
+    models_root = Path.home() / "models"
+    if models_root.is_dir():
+        for child in sorted(models_root.iterdir()):
+            if child.is_dir() and "vosk" in child.name.lower():
+                return child
+    return None
+
+
 def transcribe_audio_blob(audio_bytes: bytes, mime_type: str = "audio/webm") -> Dict[str, Any]:
-    """Transcribe an uploaded audio blob locally using faster-whisper, whisper, whisper.cpp, or vosk."""
+    """Transcribe an uploaded audio blob locally using Vosk (from ~/models/) when installed."""
     if not audio_bytes:
         return {"ok": False, "text": "", "error": "Empty audio payload."}
+
+    vmodel_dir = _find_vosk_model_dir()
+    if not vmodel_dir:
+        return {
+            "ok": False,
+            "text": "",
+            "error": "Vosk model not found in ~/models/ and Termux:API STT was not used. Install a vosk-* model in ~/models/ or grant Termux:API Mic permission.",
+        }
 
     ext = ".wav" if "wav" in mime_type else (".ogg" if "ogg" in mime_type else ".webm")
     with tempfile.TemporaryDirectory(prefix="kyros_stt_") as tmpdir:
@@ -282,54 +313,19 @@ def transcribe_audio_blob(audio_bytes: bytes, mime_type: str = "audio/webm") -> 
         wav_path = in_path
         if ext != ".wav":
             ffmpeg_exe = shutil.which("ffmpeg")
-            if ffmpeg_exe:
-                converted = Path(tmpdir) / "input.wav"
-                conv_res = _run_argv([ffmpeg_exe, "-y", "-i", str(in_path), "-ar", "16000", "-ac", "1", str(converted)], timeout=12.0)
-                if conv_res["ok"] and converted.is_file():
-                    wav_path = converted
+            if not ffmpeg_exe:
+                return {"ok": False, "text": "", "error": "ffmpeg is required to decode non-WAV audio for local Vosk STT."}
+            converted = Path(tmpdir) / "input.wav"
+            conv_res = _run_argv([ffmpeg_exe, "-y", "-i", str(in_path), "-ar", "16000", "-ac", "1", str(converted)], timeout=12.0)
+            if not conv_res["ok"] or not converted.is_file():
+                return {"ok": False, "text": "", "error": conv_res.get("stderr") or "Failed converting audio to WAV."}
+            wav_path = converted
 
-        # 1. faster-whisper
-        try:
-            from faster_whisper import WhisperModel  # type: ignore
-            model = WhisperModel(os.environ.get("KYROS_WHISPER_MODEL", "tiny.en"), device="cpu", compute_type="int8")
-            segments, _ = model.transcribe(str(wav_path), beam_size=1)
-            txt = " ".join(seg.text.strip() for seg in segments).strip()
-            if txt:
-                return {"ok": True, "text": txt, "source": "faster-whisper"}
-        except ImportError:
-            pass
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "text": "", "error": f"faster-whisper failed: {exc}"}
-
-        # 2. openai-whisper
-        try:
-            import whisper  # type: ignore
-            model = whisper.load_model(os.environ.get("KYROS_WHISPER_MODEL", "tiny.en"))
-            out = model.transcribe(str(wav_path), fp16=False)
-            txt = str(out.get("text") or "").strip()
-            if txt:
-                return {"ok": True, "text": txt, "source": "whisper"}
-        except ImportError:
-            pass
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "text": "", "error": f"whisper failed: {exc}"}
-
-        # 3. whisper.cpp CLI (whisper-cli / whisper)
-        wcpp = shutil.which("whisper-cli") or shutil.which("whisper")
-        wmodel = os.environ.get("KYROS_WHISPER_CPP_MODEL", "")
-        if wcpp and wmodel and Path(wmodel).is_file():
-            res = _run_argv([wcpp, "-m", wmodel, "-f", str(wav_path), "-nt"], timeout=20.0)
-            if res["ok"] and res["stdout"].strip():
-                return {"ok": True, "text": res["stdout"].strip(), "source": "whisper.cpp"}
-
-        # 4. vosk
         try:
             import wave
             import vosk  # type: ignore
-            vmodel_dir = os.environ.get("KYROS_VOSK_MODEL", "")
-            if vmodel_dir and Path(vmodel_dir).is_dir() and wav_path.suffix == ".wav":
-                wf = wave.open(str(wav_path), "rb")
-                model = vosk.Model(vmodel_dir)
+            with wave.open(str(wav_path), "rb") as wf:
+                model = vosk.Model(str(vmodel_dir))
                 rec = vosk.KaldiRecognizer(model, wf.getframerate())
                 while True:
                     data = wf.readframes(4000)
@@ -340,16 +336,15 @@ def transcribe_audio_blob(audio_bytes: bytes, mime_type: str = "audio/webm") -> 
                 txt = str(final_obj.get("text") or "").strip()
                 if txt:
                     return {"ok": True, "text": txt, "source": "vosk"}
+                return {"ok": False, "text": "", "error": "Vosk heard no recognizable speech."}
         except ImportError:
-            pass
+            return {
+                "ok": False,
+                "text": "",
+                "error": "Python `vosk` package is not installed. Use Termux:API speech-to-text or install vosk.",
+            }
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "text": "", "error": f"vosk failed: {exc}"}
-
-    return {
-        "ok": False,
-        "text": "",
-        "error": "No local audio transcriber (whisper.cpp, faster-whisper, vosk) installed; use termux-speech-to-text.",
-    }
+            return {"ok": False, "text": "", "error": f"Vosk STT failed: {exc}"}
 
 
 def synthesize_edge_tts(text: str, voice: str = "en-IN-PrabhatNeural") -> Dict[str, Any]:
