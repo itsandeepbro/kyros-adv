@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hmac
 import json
 import mimetypes
@@ -64,6 +65,8 @@ from .termux_bridge import (
     run_termux_api,
     run_termux_speech_to_text,
     run_termux_tts_speak,
+    synthesize_edge_tts,
+    transcribe_audio_blob,
 )
 from .web_search import run_web_search
 
@@ -719,6 +722,50 @@ class KyrosHandler(BaseHTTPRequestHandler):
             res = run_termux_speech_to_text(timeout=float(body.get("timeout") or 15.0))
             db.log_audit("voice", "termux_stt", "offline" if not client_online else "forced", "ok" if res.get("ok") else "error")
             self._json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/stt" and method == "POST":
+            audio_b64 = str(body.get("audio_base64") or "").strip()
+            if audio_b64:
+                try:
+                    raw_audio = base64.b64decode(audio_b64, validate=True)
+                except Exception:  # noqa: BLE001
+                    self._json({"ok": False, "text": "", "error": "Invalid base64 audio payload."})
+                    return
+                res = transcribe_audio_blob(raw_audio, mime_type=str(body.get("mime_type") or "audio/webm"))
+                db.log_audit("voice", "local_blob_stt", res.get("source", "blob"), "ok" if res.get("ok") else "error")
+                self._json(res)
+                return
+            res = run_termux_speech_to_text(timeout=float(body.get("timeout") or 15.0))
+            db.log_audit("voice", "stt", res.get("source", "termux"), "ok" if res.get("ok") else "error")
+            self._json(res)
+            return
+
+        if path == "/api/tts" and method == "POST":
+            settings = db.get_all_settings()
+            text = str(body.get("text") or "").strip()
+            if not text:
+                self._json({"ok": False, "error": "Text is required for TTS."})
+                return
+            client_online = bool(body.get("client_online", True))
+            mode = str(settings.get("voice_engine_mode") or "auto")
+            voice_name = str(body.get("voice") or "en-IN-PrabhatNeural")
+            if client_online and mode != "force_termux":
+                edge_res = synthesize_edge_tts(text, voice=voice_name)
+                if edge_res.get("ok"):
+                    self._json(edge_res)
+                    return
+            if not client_online or mode == "force_termux":
+                t_res = run_termux_tts_speak(
+                    text=text,
+                    engine=str(body.get("engine") or settings.get("tts_engine") or ""),
+                    pitch=body.get("pitch"),
+                    rate=body.get("rate"),
+                )
+                if t_res.get("ok"):
+                    self._json({"ok": True, "engine": "termux-tts-speak"})
+                    return
+            self._json({"ok": True, "engine": "browser", "fallback": "browser"})
             return
 
         if path == "/api/voice/tts" and method == "POST":

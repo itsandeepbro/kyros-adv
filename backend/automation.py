@@ -677,3 +677,62 @@ def needle3_route_command(raw_text: str) -> Optional[Dict[str, Any]]:
         }
 
     return None
+
+
+def plan_ui_steps(task: str, hierarchy_xml: str = "") -> Dict[str, Any]:
+    """Break a complex app task into sequential safe UI steps using optional screen hierarchy context."""
+    clean = str(task or "").strip()
+    if not clean:
+        return {"ok": False, "steps": [], "error": "Task description is required."}
+
+    nodes = parse_hierarchy_xml(hierarchy_xml) if (hierarchy_xml or "").strip() else []
+    steps: List[Dict[str, Any]] = []
+    requires_approval = False
+
+    # Split compound natural-language tasks ("open youtube and search lofi", "then ...")
+    clauses = [c.strip() for c in re.split(r"\s+(?:and\s+then|then|and)\s+", clean, flags=re.IGNORECASE) if c.strip()]
+    for idx, clause in enumerate(clauses, start=1):
+        low = clause.lower()
+        if any(k in low for k in ("send sms", "text ", "call ", "dial ")):
+            requires_approval = True
+            steps.append({
+                "step": idx,
+                "action": "approval_required",
+                "instruction": clause,
+                "requires_approval": True,
+            })
+            continue
+
+        routed = needle3_route_command(clause)
+        if routed:
+            steps.append({
+                "step": idx,
+                "action": routed["tool_id"],
+                "params": routed["params"],
+                "requires_approval": False,
+            })
+            continue
+
+        # Match against parsed accessibility hierarchy nodes when available
+        matched_node = None
+        for node in nodes:
+            label = (node.get("text") or node.get("content_desc") or "").lower()
+            if label and any(tok in label for tok in re.findall(r"[a-z0-9]{3,}", low)):
+                matched_node = node
+                break
+
+        steps.append({
+            "step": idx,
+            "action": "ui_tap" if matched_node else "accessibility_forward",
+            "instruction": clause,
+            "target_node": matched_node,
+            "requires_approval": False,
+        })
+
+    return {
+        "ok": True,
+        "task": clean,
+        "hierarchy_nodes_inspected": len(nodes),
+        "requires_approval": requires_approval,
+        "steps": steps,
+    }

@@ -4,7 +4,7 @@ import { apiJson, streamPost } from "./api.js";
 import { handleServerApproval } from "./approval.js";
 import { goTab, toast } from "./nav.js";
 import { setOrbState } from "./orb.js";
-import { captureVoiceTurn, configureVoice, speakResponse, toggleLiveTalk } from "./voice.js";
+import { captureVoiceTurn, configureVoice, speakResponse, stopSpeaking, toggleLiveTalk } from "./voice.js";
 
 let currentConvId = null;
 let currentProjectId = null;
@@ -78,14 +78,6 @@ function createBubble(role, text = "", meta = {}) {
 function appendMetaBlocks(el, meta = {}) {
   // Remove previous copy/meta blocks on re-render
   el.querySelectorAll(".sources-box,.term-out,.copy").forEach((n) => n.remove());
-
-  if (meta.tool_result?.output?.stdout !== undefined) {
-    const out = meta.tool_result.output;
-    const pre = document.createElement("div");
-    pre.className = "term-out";
-    pre.textContent = `exit ${out.exit_code} (${out.duration_ms || 0}ms)\n${out.stdout || ""}${out.stderr ? "\n[stderr]\n" + out.stderr : ""}`;
-    el.appendChild(pre);
-  }
 
   const openUrl = meta.tool_result?.output?.open_url || meta.needle_result?.results?.[0]?.output?.open_url;
   const intentUrl = meta.tool_result?.output?.launch_intent_url || meta.needle_result?.results?.[0]?.output?.launch_intent_url;
@@ -193,7 +185,7 @@ export async function openConversation(convId) {
 
   chatLog.innerHTML = "";
   if (!conv.messages.length) {
-    createBubble("ai", "Conversation ready. Ask a question, toggle Research for web-grounded links, or run an approved Termux query.");
+    createBubble("ai", "Ready. Ask anything, search the web, or control your device.");
   } else {
     conv.messages.forEach((m) => createBubble(m.role, m.content, m.meta || {}));
   }
@@ -232,6 +224,7 @@ export async function startNewConversation(projectId = currentProjectId) {
 }
 
 export async function sendMessage(rawText, opts = {}) {
+  stopSpeaking();
   const text = (rawText ?? chatInput.value).trim();
   if (!text) return { text: "", error: "" };
   if (activeController) activeController.abort();

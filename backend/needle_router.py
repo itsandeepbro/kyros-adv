@@ -24,6 +24,7 @@ _ROOT_DIR = os.path.dirname(_THIS_DIR)
 if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 
+from backend.automation import plan_ui_steps  # noqa: E402
 from backend.device_tools import ALL_DEVICE_TOOLS, TOOL_MAP, ensure_termux_path  # noqa: E402
 
 ensure_termux_path()
@@ -70,7 +71,7 @@ def _query_lfm_fallback(prompt: str, timeout: float = 20.0) -> Dict[str, Any]:
     payload = {
         "model": "LFM2.5-230M-Q4_K_M.gguf",
         "messages": [
-            {"role": "system", "content": "You are KYROS, a concise offline Android assistant."},
+            {"role": "system", "content": "You are KYROS (Kairos), an offline-capable J.A.R.V.I.S.-style personal AI assistant created by Mr. Sandeep Kumar. Be calm, concise, loyal, and context-aware."},
             {"role": "user", "content": prompt},
         ],
         "max_tokens": 256,

@@ -17,6 +17,7 @@ let wakeBusy = false;
 let wakeRecognition = null;
 let wakeStream = null;
 let lastWakeTriggerAt = 0;
+let activeAudio = null;
 
 export function configureVoice({ settings, onSendQuery }) {
   if (settings) voiceSettings = settings;
@@ -53,6 +54,18 @@ export function matchWakeWord(transcript) {
   return { matched: false, command: clean };
 }
 
+function pickNaturalVoice() {
+  if (!("speechSynthesis" in window)) return null;
+  const voices = window.speechSynthesis.getVoices() || [];
+  return (
+    voices.find((v) => /en[-_]?IN/i.test(v.lang) && /natural|neural|prabhat|rishi|heera/i.test(v.name)) ||
+    voices.find((v) => /en[-_]?IN/i.test(v.lang)) ||
+    voices.find((v) => /en[-_](GB|US)/i.test(v.lang) && /natural|neural/i.test(v.name)) ||
+    voices.find((v) => /^en/i.test(v.lang)) ||
+    null
+  );
+}
+
 function speakBrowser(cleanText) {
   return new Promise((resolve) => {
     if (!("speechSynthesis" in window)) {
@@ -62,8 +75,11 @@ function speakBrowser(cleanText) {
     try {
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(cleanText.slice(0, 750));
-      utter.lang = "en-IN";
-      utter.rate = 1.0;
+      const voice = pickNaturalVoice();
+      if (voice) utter.voice = voice;
+      utter.lang = voice?.lang || "en-IN";
+      utter.rate = 1.02;
+      utter.pitch = 0.98;
       let done = false;
       const finish = (ok) => {
         if (done) return;
@@ -83,39 +99,82 @@ function speakBrowser(cleanText) {
   });
 }
 
+function playAudioBase64(b64, mimeType = "audio/mpeg") {
+  return new Promise((resolve) => {
+    try {
+      stopSpeaking();
+      const audio = new Audio(`data:${mimeType};base64,${b64}`);
+      activeAudio = audio;
+      const done = (ok) => {
+        if (activeAudio === audio) activeAudio = null;
+        resolve(ok);
+      };
+      audio.onended = () => done(true);
+      audio.onerror = () => done(false);
+      audio.play().catch(() => done(false));
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
 export async function speakResponse(rawText, { forceSpeak = false } = {}) {
   if (!forceSpeak && !voiceSettings.voice_response) return false;
   const clean = sanitizeSpeechText(rawText);
   if (!clean) return false;
 
-  if (isOfflineSpeechMode()) {
-    try {
-      const res = await apiJson("/api/voice/tts", {
-        method: "POST",
-        body: { text: clean, client_online: navigator.onLine },
-      });
-      return Boolean(res.ok);
-    } catch {
+  const mode = voiceSettings.voice_engine_mode || "auto";
+  if (mode === "browser_only") {
+    return await speakBrowser(clean);
+  }
+
+  try {
+    const res = await apiJson("/api/tts", {
+      method: "POST",
+      body: { text: clean, client_online: navigator.onLine },
+    });
+    if (res.audio_base64) {
+      const played = await playAudioBase64(res.audio_base64, res.mime_type || "audio/mpeg");
+      if (played) return true;
+    }
+    if (res.fallback === "browser" || !res.ok) {
       return await speakBrowser(clean);
     }
+    return Boolean(res.ok);
+  } catch {
+    return await speakBrowser(clean);
   }
-  return await speakBrowser(clean);
 }
 
 export function stopSpeaking() {
+  if (activeAudio) {
+    try {
+      activeAudio.pause();
+      activeAudio.src = "";
+    } catch {}
+    activeAudio = null;
+  }
   if ("speechSynthesis" in window) {
     try { window.speechSynthesis.cancel(); } catch {}
   }
 }
 
+async function runOfflineStt(timeoutMs) {
+  const res = await apiJson("/api/stt", {
+    method: "POST",
+    body: { client_online: navigator.onLine, timeout: Math.round(timeoutMs / 1000) },
+  });
+  if (!res.ok) {
+    throw new Error(res.error || "Offline speech recognition unavailable.");
+  }
+  return { ok: true, text: res.text || "", engine: res.source || "termux-stt" };
+}
+
 export async function captureVoiceTurn({ onInterim = null, timeoutMs = 15000 } = {}) {
+  stopSpeaking();
   const mode = voiceSettings.voice_engine_mode || "auto";
   if (isOfflineSpeechMode()) {
-    const res = await apiJson("/api/voice/stt", {
-      method: "POST",
-      body: { client_online: navigator.onLine, timeout: Math.round(timeoutMs / 1000) },
-    });
-    return { ok: true, text: res.text || "", engine: "termux-stt" };
+    return await runOfflineStt(timeoutMs);
   }
 
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -123,14 +182,7 @@ export async function captureVoiceTurn({ onInterim = null, timeoutMs = 15000 } =
     if (mode === "browser_only") {
       throw new Error("Browser SpeechRecognition is unsupported on this browser.");
     }
-    if (!navigator.onLine) {
-      const res = await apiJson("/api/voice/stt", {
-        method: "POST",
-        body: { client_online: false, timeout: Math.round(timeoutMs / 1000) },
-      });
-      return { ok: true, text: res.text || "", engine: "termux-stt" };
-    }
-    throw new Error("Web Speech API unavailable here; set Voice Mode to Force Termux or go offline to use Termux Speech.");
+    return await runOfflineStt(timeoutMs);
   }
 
   return await new Promise((resolve, reject) => {
@@ -159,15 +211,12 @@ export async function captureVoiceTurn({ onInterim = null, timeoutMs = 15000 } =
 
     rec.onerror = async (e) => {
       if (settled) return;
-      if (e.error === "network" && mode !== "browser_only") {
+      const fallbackErrs = new Set(["network", "not-allowed", "service-not-allowed", "audio-capture"]);
+      if (fallbackErrs.has(e.error) && mode !== "browser_only") {
         settled = true;
         clearTimeout(timer);
         try {
-          const res = await apiJson("/api/voice/stt", {
-            method: "POST",
-            body: { client_online: false, timeout: Math.round(timeoutMs / 1000) },
-          });
-          resolve({ ok: true, text: res.text || "", engine: "termux-stt (offline fallback)" });
+          resolve(await runOfflineStt(timeoutMs));
         } catch (err) {
           reject(err);
         }

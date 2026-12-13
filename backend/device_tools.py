@@ -7,6 +7,8 @@ import os
 import re
 import shutil
 import subprocess
+import urllib.parse
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 # Ensure Termux binaries are reachable from both native Termux and proot-distro Ubuntu
@@ -66,6 +68,7 @@ _APP_PACKAGE_HINTS: Dict[str, str] = {
     "play store": "com.android.vending",
     "termux": "com.termux",
     "antigem": "ai.antigem",
+    "antiterm": "ai.antigem",
     "files": "com.android.documentsui",
     "phone": "com.google.android.dialer",
     "dialer": "com.google.android.dialer",
@@ -341,12 +344,37 @@ def _resolve_package_name(package_or_app_name: str) -> Optional[str]:
     return None
 
 
-@needle_tool(triggers=[r"\bopen\s+[a-z0-9_.\s-]+\b", r"\blaunch\s+[a-z0-9_.\s-]+\b", r"\bstart\s+app\b"])
-def open_android_app(package_or_app_name: str) -> Dict[str, Any]:
-    """Open an installed Android app by name or package ID using am start intents."""
-    pkg = _resolve_package_name(package_or_app_name)
+@needle_tool(triggers=[r"\bopen\s+[a-z0-9_.\s-]+\b", r"\blaunch\s+[a-z0-9_.\s-]+\b", r"\bstart\s+app\b", r"\bsearch\s+.+\s+on\s+[a-z0-9_.\s-]+\b"])
+def open_android_app(app_name: str, query: str = "") -> Dict[str, Any]:
+    """Open an installed Android app by name or package ID, with optional in-app search/task query."""
+    pkg = _resolve_package_name(app_name)
     if not pkg:
-        return {"ok": False, "error": f"Could not resolve app package for '{package_or_app_name}'"}
+        return {"ok": False, "error": f"Could not resolve app package for '{app_name}'"}
+
+    clean_q = str(query or "").strip()
+    low_name = str(app_name or "").strip().lower()
+    open_url = ""
+    launch_intent_url = f"intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package={pkg};end"
+
+    if clean_q:
+        enc_q = urllib.parse.quote_plus(clean_q)
+        if pkg == "com.google.android.youtube" or low_name in ("youtube", "yt"):
+            open_url = f"https://www.youtube.com/results?search_query={enc_q}"
+            launch_intent_url = f"intent://www.youtube.com/results?search_query={enc_q}#Intent;scheme=https;package={pkg};end"
+        elif pkg == "com.whatsapp" or low_name == "whatsapp":
+            open_url = f"https://wa.me/?text={urllib.parse.quote(clean_q)}"
+            launch_intent_url = f"intent://send?text={urllib.parse.quote(clean_q)}#Intent;scheme=whatsapp;package={pkg};end"
+        elif pkg == "com.google.android.apps.maps" or "maps" in low_name:
+            launch_intent_url = f"intent:#Intent;action=android.intent.action.VIEW;data=geo%3A0%2C0%3Fq%3D{enc_q};package={pkg};end"
+        elif pkg == "com.spotify.music" or low_name == "spotify":
+            launch_intent_url = f"intent:#Intent;action=android.intent.action.VIEW;data=spotify%3Asearch%3A{enc_q};package={pkg};end"
+        elif pkg == "com.android.vending" or "play store" in low_name:
+            launch_intent_url = f"intent:#Intent;action=android.intent.action.VIEW;data=market%3A%2F%2Fsearch%3Fq%3D{enc_q};package={pkg};end"
+        elif pkg == "com.android.chrome" or low_name in ("chrome", "browser"):
+            open_url = f"https://www.google.com/search?q={enc_q}"
+            launch_intent_url = f"intent://www.google.com/search?q={enc_q}#Intent;scheme=https;package={pkg};end"
+        elif pkg == "ai.antigem" or low_name in ("antigem", "antiterm"):
+            launch_intent_url = f"intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package={pkg};S.kyros_task={urllib.parse.quote(clean_q)};end"
 
     # Resolve launcher component offline first
     comp = None
@@ -362,7 +390,9 @@ def open_android_app(package_or_app_name: str) -> Dict[str, Any]:
                 break
 
     am_bin = "termux-am" if _resolve_bin("termux-am") else "am"
-    if comp:
+    if clean_q and open_url:
+        argv = [am_bin, "start", "--user", "0", "-a", "android.intent.action.VIEW", "-d", open_url, "-p", pkg]
+    elif comp:
         argv = [am_bin, "start", "--user", "0", "-n", comp]
     else:
         argv = [am_bin, "start", "--user", "0", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", pkg]
@@ -371,12 +401,46 @@ def open_android_app(package_or_app_name: str) -> Dict[str, Any]:
     combined = f"{res.get('stdout', '')}\n{res.get('stderr', '')}".lower()
     bal_blocked = "background activity" in combined or "not allowed to start" in combined
     return {
-        "ok": bool(res.get("ok")) and not bal_blocked,
-        "package": pkg,
-        "component": comp,
-        "background_launch_blocked": bal_blocked,
         **res,
+        "ok": bool(res.get("ok")) or bool(launch_intent_url),
+        "app": app_name,
+        "package": pkg,
+        "query": clean_q,
+        "component": comp,
+        "open_url": open_url,
+        "launch_intent_url": launch_intent_url,
+        "background_launch_blocked": bal_blocked,
     }
+
+
+@needle_tool(triggers=[r"\b(run|execute|check)\b.*\b(git status|git log|ls|pwd|workspace)\b", r"\bantigem\s+command\b"])
+def run_antigem_command(command: str) -> Dict[str, Any]:
+    """Execute a safe allowlisted Termux/AntiGem workspace command via termux_bridge."""
+    clean = str(command or "").strip()
+    low = clean.lower()
+    action_map = {
+        "pwd": ("pwd", {}),
+        "ls": ("ls_dir", {"path": "."}),
+        "list files": ("ls_dir", {"path": "."}),
+        "git status": ("git_status", {"path": "."}),
+        "git log": ("git_log", {"path": ".", "limit": 6}),
+        "git branch": ("git_branch", {"path": "."}),
+        "git diff": ("git_diff_stat", {"path": "."}),
+    }
+    matched = action_map.get(low)
+    if not matched:
+        return {
+            "ok": False,
+            "error": "Command not in safe AntiGem allowlist (supported: pwd, ls, git status, git log, git branch, git diff).",
+        }
+    try:
+        from backend.termux_bridge import execute_allowlisted_command
+        roots = [Path(os.environ.get("KYROS_WORKSPACE", "/data/user/0/ai.antigem/files/home/kyros-v1"))]
+        res = execute_allowlisted_command(matched[0], matched[1], roots)
+        out_txt = (res.get("stdout") or res.get("stderr") or "").strip()[:1200]
+        return {"ok": bool(res.get("ok")), "exit_code": res.get("exit_code", 0), "output": out_txt}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
 
 
 @needle_tool(triggers=[r"\b(tap|click|swipe|scroll|press)\b.*\b(screen|button|on-screen|ui)\b", r"\baccessibility\b"])
@@ -412,6 +476,7 @@ ALL_DEVICE_TOOLS = [
     get_set_clipboard,
     send_notification,
     open_android_app,
+    run_antigem_command,
     forward_to_accessibility_service,
 ]
 

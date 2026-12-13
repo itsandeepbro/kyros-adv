@@ -65,14 +65,6 @@
       <p class="small muted" id="liveTalkTranscript" style="margin:6px 0 0">Say anything — KYROS listens and replies automatically.</p>
     </div>
 
-    <div class="section-title">Quick actions</div>
-    <div class="suggest">
-      <button class="glass" data-prompt="study progress"><span class="ic">◎</span><b>Study status</b><span>Tasks &amp; due revisions</span></button>
-      <button class="glass" data-prompt="device info"><span class="ic">☰</span><b>Device telemetry</b><span>Live RAM, storage &amp; battery</span></button>
-      <button class="glass" data-prompt="/research Latest CBSE Class 10 2026-27 sample paper pattern"><span class="ic">✦</span><b>Gemini research</b><span>Grounded web search &amp; links</span></button>
-      <button class="glass" data-prompt="git status"><span class="ic">◷</span><b>Workspace status</b><span>Safe Termux repo check</span></button>
-    </div>
-
     <div class="section-title">At a glance</div>
     <div class="card glass expand" id="briefCard">
       <button class="row" style="width:100%;text-align:left" data-expand aria-expanded="false">
@@ -122,7 +114,7 @@
         <button type="button" class="icon-btn" id="pinCurrentChatBtn" aria-label="Pin current conversation" title="Pin conversation">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5M9 3h6l-1 6 3 3v2H7v-2l3-3z"/></svg>
         </button>
-        <input id="chatInput" type="text" placeholder="Message KYROS or run a Termux command…" autocomplete="off" aria-label="Message KYROS"/>
+        <input id="chatInput" type="text" placeholder="Message KYROS…" autocomplete="off" aria-label="Message KYROS"/>
         <button type="button" class="mic-btn" id="chatMic" aria-label="Voice input" aria-pressed="false">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 19v3"/></svg>
         </button>
@@ -285,12 +277,8 @@
     </div>
     <div class="list-card glass" id="mcpServersList" style="margin-top:0"></div>
 
-    <div class="section-title">Agents (Needle 3, Artemis &amp; AI)</div>
+    <div class="section-title">Agents</div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px" id="agentGrid"></div>
-
-    <div class="section-title">Tools &amp; Offline Automation</div>
-    <div class="list-card glass" id="toolsList" style="margin-top:0"></div>
-    <div class="tool-output" id="toolRunOutput" hidden></div>
 
     <div class="section-title">Settings &amp; Permissions</div>
     <div class="list-card glass" style="margin-bottom:6px">

@@ -1,7 +1,6 @@
 /** More tab: Device Telemetry, Multi-Provider & Custom APIs, Model Fetcher, MCP Servers, Agents, Artemis & Voice Settings. */
 
 import { apiJson } from "./api.js";
-import { handleServerApproval } from "./approval.js";
 import { applyReducedBlur, onTabChange, toast } from "./nav.js";
 import { syncChatSettings } from "./chat.js";
 import {
@@ -163,82 +162,6 @@ export async function refreshModels() {
       toast(`Model: ${m.label}`);
     });
     menu.appendChild(btn);
-  });
-}
-
-async function runTool(toolId, params = {}) {
-  const outBox = document.getElementById("toolRunOutput");
-  outBox.hidden = false;
-  outBox.textContent = `Running ${toolId}…`;
-  try {
-    const res = await apiJson("/api/tools/run", {
-      method: "POST",
-      body: { tool_id: toolId, params },
-    });
-    if (res.requires_approval) {
-      outBox.textContent = `Awaiting confirmation for ${res.approval.action}…`;
-      await handleServerApproval(res.approval, (execRes) => {
-        outBox.textContent = JSON.stringify(execRes, null, 2);
-      });
-      return;
-    }
-    outBox.textContent = JSON.stringify(res, null, 2);
-    toast(res.ok ? `${toolId} succeeded` : (res.error || `${toolId} failed`));
-  } catch (err) {
-    outBox.textContent = `Error: ${err.message}`;
-    toast(err.message);
-  }
-}
-
-function openToolParamForm(t) {
-  const props = t.input_schema?.properties || {};
-  const keys = Object.keys(props);
-  const hints = t.params_hint || {};
-  const allKeys = [...new Set([...Object.keys(hints), ...keys])];
-
-  if (!allKeys.length) {
-    runTool(t.id, {});
-    return;
-  }
-
-  openInspector(`Run · ${t.name}`, (body) => {
-    body.appendChild(el("p", { className: "small muted", textContent: t.description }));
-    const inputs = {};
-    allKeys.forEach((k) => {
-      const schemaType = props[k]?.type || typeof hints[k];
-      if (schemaType === "boolean") {
-        const sel = el("select", { className: "text-input" }, [
-          el("option", { value: "true", textContent: "true (ON)" }),
-          el("option", { value: "false", textContent: "false (OFF)" }),
-        ]);
-        sel.value = String(Boolean(hints[k] ?? true));
-        inputs[k] = () => sel.value === "true";
-        body.appendChild(makeField(k, sel));
-      } else {
-        const inp = el("input", {
-          className: "text-input",
-          type: schemaType === "number" || schemaType === "integer" ? "number" : "text",
-          value: hints[k] !== undefined ? String(hints[k]) : "",
-          placeholder: props[k]?.description || k,
-        });
-        inputs[k] = () => {
-          const v = inp.value.trim();
-          if (schemaType === "integer") return parseInt(v || "0", 10);
-          if (schemaType === "number") return parseFloat(v || "0");
-          return v;
-        };
-        body.appendChild(makeField(k, inp));
-      }
-    });
-
-    const go = el("button", { className: "btn-primary", textContent: t.requires_approval ? "Continue to Confirmation" : "Execute Tool" });
-    go.addEventListener("click", () => {
-      const params = {};
-      for (const [k, getter] of Object.entries(inputs)) params[k] = getter();
-      closeInspector();
-      runTool(t.id, params);
-    });
-    body.appendChild(go);
   });
 }
 
@@ -644,9 +567,8 @@ async function openArtemisInspector() {
 }
 
 export async function refreshAgentsAndTools() {
-  const [agRes, toolRes] = await Promise.all([apiJson("/api/agents"), apiJson("/api/tools")]);
+  const agRes = await apiJson("/api/agents");
   const agents = agRes.agents || [];
-  const tools = toolRes.tools || [];
   const activeAgent = currentSettings.active_agent || "maya";
 
   const grid = document.getElementById("agentGrid");
@@ -672,45 +594,13 @@ export async function refreshAgentsAndTools() {
           await refreshAgentsAndTools();
           toast(`${ag.name} active`);
         });
-        const tlist = el("div", { className: "list-card glass" });
-        ag.tools.forEach((t) => {
-          const rbtn = el("button", { className: "btn-soft", textContent: "Run", disabled: !t.available });
-          rbtn.addEventListener("click", () => {
-            closeInspector();
-            openToolParamForm(t);
-          });
-          tlist.appendChild(el("div", { className: "tool-row" }, [
-            el("div", { className: "grow" }, [
-              el("b", { textContent: t.name }),
-              el("span", { className: "small muted", style: { display: "block" }, textContent: `${t.status_text} · ${t.description}` }),
-            ]),
-            rbtn,
-          ]));
-        });
         body.append(
           el("p", { className: "small muted", textContent: ag.description }),
           useBtn,
-          el("div", { className: "section-title", textContent: `Assigned Tools (${ag.tools.length})` }),
-          tlist,
         );
       });
     });
     grid.appendChild(card);
-  });
-
-  const toolsWrap = document.getElementById("toolsList");
-  toolsWrap.innerHTML = "";
-  tools.forEach((t) => {
-    const runBtn = el("button", { className: "btn-soft", textContent: "Run", disabled: !t.available });
-    runBtn.addEventListener("click", () => openToolParamForm(t));
-    toolsWrap.appendChild(el("div", { className: "tool-row" }, [
-      el("div", { className: "grow" }, [
-        el("b", { textContent: `${t.name} `, style: { fontSize: "14px" } }),
-        el("span", { className: `badge-mini ${!t.available ? "bad" : t.requires_approval ? "warn" : "ok"}`, textContent: t.status_text }),
-        el("span", { className: "small muted", style: { display: "block", marginTop: "2px" }, textContent: `${t.category} · ${t.description}` }),
-      ]),
-      runBtn,
-    ]));
   });
 }
 

@@ -660,6 +660,62 @@ class KyrosV1Tests(unittest.TestCase):
             mcp_srv.shutdown()
             mcp_srv.server_close()
 
+    def test_step1_stt_tts_and_inbuilt_automation(self):
+        import base64
+        from backend.automation import plan_ui_steps
+        from backend.device_tools import open_android_app, run_antigem_command
+
+        auth = self._pair_cookie()
+
+        # 1. POST /api/stt with termux-speech-to-text mock (works even when client is online fallback)
+        with patch("backend.server.run_termux_speech_to_text", return_value={"ok": True, "text": "open youtube", "source": "termux-speech-to-text"}):
+            st, _, raw = self._req("/api/stt", "POST", {"timeout": 10}, headers=auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["text"], "open youtube")
+
+        # 2. POST /api/stt with audio_base64 blob -> clean JSON response
+        fake_b64 = base64.b64encode(b"RIFF....WAVE").decode("ascii")
+        with patch("backend.server.transcribe_audio_blob", return_value={"ok": True, "text": "hello kairos", "source": "whisper.cpp"}):
+            st, _, raw = self._req("/api/stt", "POST", {"audio_base64": fake_b64, "mime_type": "audio/wav"}, headers=auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["text"], "hello kairos")
+
+        # 3. POST /api/tts online edge-tts -> offline termux-tts-speak -> browser fallback
+        with patch("backend.server.synthesize_edge_tts", return_value={"ok": True, "engine": "edge-tts", "audio_base64": "SUQz", "mime_type": "audio/mpeg"}):
+            st, _, raw = self._req("/api/tts", "POST", {"text": "Good morning sir.", "client_online": True}, headers=auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["engine"], "edge-tts")
+
+        with patch("backend.server.run_termux_tts_speak", return_value={"ok": True, "source": "termux-tts-speak", "exit_code": 0}):
+            st, _, raw = self._req("/api/tts", "POST", {"text": "Offline ready.", "client_online": False}, headers=auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["engine"], "termux-tts-speak")
+
+        with patch("backend.server.synthesize_edge_tts", return_value={"ok": False, "error": "missing"}):
+            st, _, raw = self._req("/api/tts", "POST", {"text": "Fallback.", "client_online": True}, headers=auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["fallback"], "browser")
+
+        # 4. open_android_app with query generates foreground launch_intent_url and open_url
+        with patch("backend.device_tools._run_cmd", return_value={"ok": False, "returncode": 1, "stdout": "", "stderr": "background activity launch blocked"}):
+            res_yt = open_android_app("youtube", query="lofi beats")
+        self.assertTrue(res_yt["ok"])
+        self.assertEqual(res_yt["package"], "com.google.android.youtube")
+        self.assertIn("lofi+beats", res_yt["open_url"])
+        self.assertTrue(res_yt["launch_intent_url"].startswith("intent://www.youtube.com/results?search_query=lofi+beats#Intent;"))
+
+        # 5. run_antigem_command rejects non-allowlisted command and executes pwd
+        bad_cmd = run_antigem_command("rm -rf /")
+        self.assertFalse(bad_cmd["ok"])
+        ok_cmd = run_antigem_command("pwd")
+        self.assertTrue(ok_cmd["ok"])
+
+        # 6. plan_ui_steps breaks compound tasks and gates SMS/call
+        plan = plan_ui_steps("open youtube and send sms to Mom")
+        self.assertTrue(plan["ok"])
+        self.assertTrue(plan["requires_approval"])
+        self.assertEqual(len(plan["steps"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

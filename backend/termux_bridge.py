@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
 import os
 import platform
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -265,6 +268,121 @@ def run_termux_tts_speak(text: str, engine: str = "", pitch: Optional[float] = N
     argv.append(clean)
     res = _run_argv(argv, timeout=20.0)
     return {"ok": res["ok"], "source": "termux-tts-speak", "stderr": res.get("stderr", ""), "exit_code": res["exit_code"]}
+
+
+def transcribe_audio_blob(audio_bytes: bytes, mime_type: str = "audio/webm") -> Dict[str, Any]:
+    """Transcribe an uploaded audio blob locally using faster-whisper, whisper, whisper.cpp, or vosk."""
+    if not audio_bytes:
+        return {"ok": False, "text": "", "error": "Empty audio payload."}
+
+    ext = ".wav" if "wav" in mime_type else (".ogg" if "ogg" in mime_type else ".webm")
+    with tempfile.TemporaryDirectory(prefix="kyros_stt_") as tmpdir:
+        in_path = Path(tmpdir) / f"input{ext}"
+        in_path.write_bytes(audio_bytes)
+        wav_path = in_path
+        if ext != ".wav":
+            ffmpeg_exe = shutil.which("ffmpeg")
+            if ffmpeg_exe:
+                converted = Path(tmpdir) / "input.wav"
+                conv_res = _run_argv([ffmpeg_exe, "-y", "-i", str(in_path), "-ar", "16000", "-ac", "1", str(converted)], timeout=12.0)
+                if conv_res["ok"] and converted.is_file():
+                    wav_path = converted
+
+        # 1. faster-whisper
+        try:
+            from faster_whisper import WhisperModel  # type: ignore
+            model = WhisperModel(os.environ.get("KYROS_WHISPER_MODEL", "tiny.en"), device="cpu", compute_type="int8")
+            segments, _ = model.transcribe(str(wav_path), beam_size=1)
+            txt = " ".join(seg.text.strip() for seg in segments).strip()
+            if txt:
+                return {"ok": True, "text": txt, "source": "faster-whisper"}
+        except ImportError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "text": "", "error": f"faster-whisper failed: {exc}"}
+
+        # 2. openai-whisper
+        try:
+            import whisper  # type: ignore
+            model = whisper.load_model(os.environ.get("KYROS_WHISPER_MODEL", "tiny.en"))
+            out = model.transcribe(str(wav_path), fp16=False)
+            txt = str(out.get("text") or "").strip()
+            if txt:
+                return {"ok": True, "text": txt, "source": "whisper"}
+        except ImportError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "text": "", "error": f"whisper failed: {exc}"}
+
+        # 3. whisper.cpp CLI (whisper-cli / whisper)
+        wcpp = shutil.which("whisper-cli") or shutil.which("whisper")
+        wmodel = os.environ.get("KYROS_WHISPER_CPP_MODEL", "")
+        if wcpp and wmodel and Path(wmodel).is_file():
+            res = _run_argv([wcpp, "-m", wmodel, "-f", str(wav_path), "-nt"], timeout=20.0)
+            if res["ok"] and res["stdout"].strip():
+                return {"ok": True, "text": res["stdout"].strip(), "source": "whisper.cpp"}
+
+        # 4. vosk
+        try:
+            import wave
+            import vosk  # type: ignore
+            vmodel_dir = os.environ.get("KYROS_VOSK_MODEL", "")
+            if vmodel_dir and Path(vmodel_dir).is_dir() and wav_path.suffix == ".wav":
+                wf = wave.open(str(wav_path), "rb")
+                model = vosk.Model(vmodel_dir)
+                rec = vosk.KaldiRecognizer(model, wf.getframerate())
+                while True:
+                    data = wf.readframes(4000)
+                    if not data:
+                        break
+                    rec.AcceptWaveform(data)
+                final_obj = json.loads(rec.FinalResult() or "{}")
+                txt = str(final_obj.get("text") or "").strip()
+                if txt:
+                    return {"ok": True, "text": txt, "source": "vosk"}
+        except ImportError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "text": "", "error": f"vosk failed: {exc}"}
+
+    return {
+        "ok": False,
+        "text": "",
+        "error": "No local audio transcriber (whisper.cpp, faster-whisper, vosk) installed; use termux-speech-to-text.",
+    }
+
+
+def synthesize_edge_tts(text: str, voice: str = "en-IN-PrabhatNeural") -> Dict[str, Any]:
+    """Synthesize natural neural speech via edge-tts when online and installed."""
+    clean = (text or "").strip()[:800]
+    if not clean:
+        return {"ok": False, "error": "Text is required for TTS."}
+    selected_voice = voice if re.match(r"^[A-Za-z0-9_-]+$", voice or "") else "en-IN-PrabhatNeural"
+    try:
+        import edge_tts  # type: ignore
+
+        async def _synth() -> bytes:
+            comm = edge_tts.Communicate(clean, selected_voice)
+            chunks: List[bytes] = []
+            async for item in comm.stream():
+                if item.get("type") == "audio" and item.get("data"):
+                    chunks.append(item["data"])
+            return b"".join(chunks)
+
+        audio_bytes = asyncio.run(_synth())
+        if audio_bytes:
+            return {
+                "ok": True,
+                "engine": "edge-tts",
+                "voice": selected_voice,
+                "mime_type": "audio/mpeg",
+                "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
+            }
+        return {"ok": False, "error": "edge-tts returned empty audio."}
+    except ImportError:
+        return {"ok": False, "error": "edge-tts is not installed."}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"edge-tts failed: {exc}"}
 
 
 def probe_termux_api() -> Dict[str, Dict[str, Any]]:

@@ -495,9 +495,12 @@ def stream_openai_compat_chat(
         return
 
     endpoint = clean_base if clean_base.endswith("/chat/completions") else f"{clean_base}/chat/completions"
-    formatted: List[Dict[str, str]] = []
-    if system_instruction.strip():
-        formatted.append({"role": "system", "content": system_instruction.strip()})
+    default_persona = (
+        "You are KYROS (Kairos), an offline-capable J.A.R.V.I.S.-style personal AI assistant "
+        "created by Mr. Sandeep Kumar. Be calm, concise, loyal, and context-aware."
+    )
+    sys_txt = system_instruction.strip() or default_persona
+    formatted: List[Dict[str, str]] = [{"role": "system", "content": sys_txt}]
     for m in messages:
         if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip():
             formatted.append({"role": m["role"], "content": str(m["content"])})
