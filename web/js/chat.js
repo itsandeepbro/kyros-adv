@@ -778,6 +778,63 @@ export async function initChat() {
   });
   document.getElementById("chatLiveBtn").addEventListener("click", toggleLiveTalk);
 
+  // Reading Space toggle
+  const readingBtn = document.getElementById("readingSpaceBtn");
+  const chatScreen = document.getElementById("screen-chat");
+  if (readingBtn && chatScreen) {
+    readingBtn.addEventListener("click", () => {
+      const on = chatScreen.classList.toggle("reading-mode");
+      readingBtn.setAttribute("aria-pressed", String(on));
+      toast(on ? "Reading Space enabled" : "Reading Space normal");
+    });
+  }
+
+  // Pull Up / Pull Down Handle for Timings With Chat & Reading Space
+  const pullHandle = document.getElementById("chatPullHandle");
+  const utilPanel = document.getElementById("chatUtilityPanel");
+  const pullLabel = document.getElementById("chatPullLabel");
+  if (pullHandle && utilPanel) {
+    const setUtilOpen = (open) => {
+      utilPanel.hidden = !open;
+      if (pullLabel) pullLabel.textContent = open ? "Pull ↑ Hide Timings" : "Pull ↓ Timings & Reading";
+    };
+    let dragY = 0;
+    let moved = false;
+    pullHandle.addEventListener("pointerdown", (e) => { dragY = e.clientY; moved = false; });
+    pullHandle.addEventListener("pointermove", (e) => {
+      const dy = e.clientY - dragY;
+      if (dy > 24) { moved = true; setUtilOpen(true); }
+      else if (dy < -24) { moved = true; setUtilOpen(false); }
+    });
+    pullHandle.addEventListener("click", () => {
+      if (!moved) setUtilOpen(utilPanel.hidden);
+    });
+  }
+
+  // Timings With Chat live stopwatch/countdown
+  let timerSec = 25 * 60;
+  let timerRunning = false;
+  const timerDisp = document.getElementById("chatTimerDisplay");
+  const drawChatTimer = () => {
+    if (!timerDisp) return;
+    const m = Math.floor(timerSec / 60);
+    const s = timerSec % 60;
+    timerDisp.textContent = `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  };
+  setInterval(() => {
+    if (timerRunning && timerSec > 0) {
+      timerSec -= 1;
+      drawChatTimer();
+      if (timerSec === 0) {
+        timerRunning = false;
+        toast("Study timing block complete!");
+      }
+    }
+  }, 1000);
+  document.getElementById("chatTimerStartBtn")?.addEventListener("click", () => { timerRunning = true; toast("Chat timing started"); });
+  document.getElementById("chatTimerPauseBtn")?.addEventListener("click", () => { timerRunning = false; });
+  document.getElementById("chatTimerResetBtn")?.addEventListener("click", () => { timerRunning = false; timerSec = 25 * 60; drawChatTimer(); });
+
   // Load most recent conversation or seed one
   const list = await apiJson("/api/conversations");
   if ((list.conversations || []).length > 0) {

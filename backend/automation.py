@@ -87,6 +87,20 @@ APP_CATALOG: List[Dict[str, Any]] = [
         "supports_query": False,
     },
     {
+        "id": "rapido",
+        "name": "Rapido",
+        "aliases": ["rapido", "rapido bike", "rapido auto"],
+        "packages": ["com.rapido.passenger"],
+        "supports_query": False,
+    },
+    {
+        "id": "minecraft",
+        "name": "Minecraft",
+        "aliases": ["minecraft", "mcpe"],
+        "packages": ["com.mojang.minecraftpe"],
+        "supports_query": False,
+    },
+    {
         "id": "gmail",
         "name": "Gmail",
         "aliases": ["gmail", "mail", "email"],

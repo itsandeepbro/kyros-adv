@@ -69,6 +69,9 @@ _APP_PACKAGE_HINTS: Dict[str, str] = {
     "termux": "com.termux",
     "antigem": "ai.antigem",
     "antiterm": "ai.antigem",
+    "rapido": "com.rapido.passenger",
+    "minecraft": "com.mojang.minecraftpe",
+    "chatgpt": "com.openai.chatgpt",
     "files": "com.android.documentsui",
     "phone": "com.google.android.dialer",
     "dialer": "com.google.android.dialer",
@@ -443,20 +446,30 @@ def run_antigem_command(command: str) -> Dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
-@needle_tool(triggers=[r"\b(tap|click|swipe|scroll|press)\b.*\b(screen|button|on-screen|ui)\b", r"\baccessibility\b"])
+@needle_tool(triggers=[r"\b(tap|click|swipe|scroll|press|subscribe)\b.*\b(screen|button|on-screen|ui|channel)?\b", r"\baccessibility\b", r"\b(go home|go back|recent apps|take screenshot|read screen)\b"])
 def forward_to_accessibility_service(instruction: str) -> Dict[str, Any]:
-    """Forward complex on-screen UI taps, swipes, or text-hierarchy actions to the Kyros Android APK AccessibilityService."""
+    """Forward on-screen UI taps, swipes, or navigation actions to the Kyros Android APK AccessibilityService."""
     clean = str(instruction or "").strip()
-    return {
-        "ok": False,
-        "bridge": "kyros_apk_accessibility_service",
-        "queued": False,
-        "instruction": clean,
-        "reason": (
-            "On-screen UI taps/swipes require the Kyros Android APK AccessibilityService (Phase 7). "
-            "In standalone Termux, Android blocks cross-app UI injection."
-        ),
-    }
+    if not clean:
+        return {"ok": False, "error": "instruction is required"}
+    import urllib.request
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:8765/api/accessibility/queue",
+            data=json.dumps({"instruction": clean}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": "http://127.0.0.1:8765"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "bridge": "kyros_apk_accessibility_service",
+            "queued": False,
+            "instruction": clean,
+            "error": str(exc),
+        }
 
 
 ALL_DEVICE_TOOLS = [

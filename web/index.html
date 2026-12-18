@@ -15,9 +15,13 @@
   <header class="topbar">
     <div class="avatar" aria-hidden="true">K</div>
     <button class="wordmark" id="wordmarkBtn" aria-label="KYROS — tap to change theme" title="Tap to change theme">KYR<span>O</span>S</button>
+    <span class="chip" style="padding:3px 8px;font-size:10.5px;color:#20C8F5;border-color:rgba(32,200,245,.35)">@Kyros</span>
     <span class="chip" id="termuxBadge" style="padding:4px 9px;font-size:11px;white-space:nowrap;flex-shrink:0"><span class="dot amber" id="termuxDot"></span><span id="termuxStateTxt">Off</span></span>
     <div style="flex:1"></div>
     <div class="clock"><span id="clockTime">--:--</span><small id="clockDate">—</small></div>
+    <button class="icon-btn" id="topHudBtn" aria-label="Open Pop-up Window (HTML & 3D)" title="Pop-Up Window (HTML & 3D)">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M9 3v18M3 15h6"/></svg>
+    </button>
     <button class="icon-btn" id="settingsBtn" aria-label="Settings">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.24.6.86 1 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg>
     </button>
@@ -51,6 +55,7 @@
       <div class="state-switch" style="margin-top:12px">
         <button type="button" id="homeLiveTalkBtn" aria-pressed="false">◎ Live Talk</button>
         <button type="button" id="homeWakeQuickBtn" aria-pressed="false">👂 Hey KYROS: Off</button>
+        <button type="button" id="homeHoldChatBtn" title="Hold 0.4s to open Chat">✋ Hold for Chat</button>
       </div>
     </section>
 
@@ -65,13 +70,30 @@
       <p class="small muted" id="liveTalkTranscript" style="margin:6px 0 0">Say anything — KYROS listens and replies automatically.</p>
     </div>
 
-    <div class="section-title">At a glance</div>
-    <div class="card glass expand" id="briefCard">
-      <button class="row" style="width:100%;text-align:left" data-expand aria-expanded="false">
-        <div class="grow"><h3>Today's brief</h3><p id="briefSummary">Loading local study &amp; device summary…</p></div>
+    <div class="section-title">Live voice &amp; HUD mirror</div>
+    <div class="card glass" id="homeLivePreview" style="padding:12px 14px;margin-bottom:14px">
+      <div class="small" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><b style="color:#7dd3fc">you:</b> <span id="homePreviewYou" class="muted">How can I assist you, sir?</span></div>
+      <div class="small" style="margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><b style="color:#38bdf8">kyros:</b> <span id="homePreviewKyros">Ready offline, sir.</span></div>
+    </div>
+
+    <div class="section-title">
+      <span>All live chats</span>
+      <button class="btn-soft" id="refreshHomeChatsBtn" style="padding:4px 10px;font-size:11px">↻ Sync</button>
+    </div>
+    <div class="home-chats-strip" id="homeLiveChats"></div>
+
+    <div class="section-title">Today's Briefing</div>
+    <div class="card glass expand open" id="briefCard">
+      <button class="row" style="width:100%;text-align:left" data-expand aria-expanded="true">
+        <div class="grow"><h3>Today's News &amp; Tasks</h3><p id="briefSummary">Loading briefing…</p></div>
         <svg class="chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
       </button>
-      <div class="expand-body" style="padding:12px 0 0" id="briefBody">Connect Termux pairing code to view live study progress and hardware stats.</div>
+      <div class="expand-body" style="padding:10px 0 0" id="briefBody">
+        <div class="brief-cols">
+          <div class="brief-box"><h4>Top News</h4><div id="briefNewsList" class="small muted">Connect pairing code to load headlines.</div></div>
+          <div class="brief-box"><h4>Today's Tasks</h4><div id="briefTasksList" class="small muted">No pending tasks loaded yet.</div></div>
+        </div>
+      </div>
     </div>
 
     <form class="composer glass" id="homeComposer">
@@ -98,10 +120,29 @@
         <p id="chatSub" class="small muted" style="margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" hidden></p>
       </div>
       <button class="btn-soft" id="chatLiveBtn" aria-pressed="false" title="Start Live Voice Conversation">Talk</button>
+      <button class="btn-soft" id="readingSpaceBtn" aria-pressed="false" title="Toggle Reading Space">Read</button>
       <button class="btn-soft" id="researchToggleBtn" aria-pressed="false" title="Toggle Web Search Research">Search</button>
       <button class="icon-btn" id="newChatBtn" aria-label="New conversation" title="New conversation">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
       </button>
+    </div>
+
+    <div class="pull-handle" id="chatPullHandle" role="button" tabindex="0" title="Pull down / tap for Timings & Reading Space">
+      <span class="grip"></span><span id="chatPullLabel">Pull ↓ Timings &amp; Reading</span>
+    </div>
+
+    <div class="chat-utility glass" id="chatUtilityPanel" hidden>
+      <div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div>
+          <span class="small muted">Timings With Chat</span>
+          <b id="chatTimerDisplay" style="margin-left:8px;color:#20C8F5;font-variant-numeric:tabular-nums">25:00</b>
+        </div>
+        <div class="row" style="gap:6px">
+          <button class="btn-soft" type="button" id="chatTimerStartBtn" style="padding:5px 10px;font-size:11px">Start 25m</button>
+          <button class="btn-soft" type="button" id="chatTimerPauseBtn" style="padding:5px 10px;font-size:11px">Pause</button>
+          <button class="btn-soft" type="button" id="chatTimerResetBtn" style="padding:5px 10px;font-size:11px">Reset</button>
+        </div>
+      </div>
     </div>
 
     <div class="pinned-strip" id="pinnedStrip" hidden aria-label="Pinned chats and projects"></div>

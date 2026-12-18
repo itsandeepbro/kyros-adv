@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
 import hmac
 import json
 import mimetypes
 import os
 import re
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -195,6 +197,56 @@ class ReminderWatcher:
                 print(f"[reminders] error: {redact_secrets(str(exc))}", file=sys.stderr)
 
 
+_A11Y_LOCK = threading.Lock()
+_A11Y_QUEUE: deque[Dict[str, Any]] = deque(maxlen=30)
+_A11Y_RESULTS: Dict[str, Dict[str, Any]] = {}
+_A11Y_CONTEXT: Dict[str, Any] = {"updated_at": 0.0, "package": "", "text": ""}
+_A11Y_LAST_SEEN: float = 0.0
+_BRIEFING_NEWS_CACHE: Dict[str, Any] = {"ts": 0.0, "news": [], "status": "offline"}
+
+
+def _enqueue_a11y_instruction(instruction: str) -> Dict[str, Any]:
+    low = (instruction or "").lower().strip()
+    action = "clickText"
+    target = ""
+    value = ""
+    if "go home" in low or low == "home":
+        action = "home"
+    elif "go back" in low or low == "back":
+        action = "back"
+    elif "recent" in low:
+        action = "recents"
+    elif "scroll down" in low or "swipe down" in low:
+        action = "scrollDown"
+    elif "scroll up" in low or "swipe up" in low:
+        action = "scrollUp"
+    elif "screenshot" in low:
+        action = "screenshot"
+    elif "lock screen" in low:
+        action = "lock"
+    elif low.startswith("type ") or low.startswith("write "):
+        action = "typeText"
+        value = re.sub(r"^(?:type|write)\s+", "", instruction.strip(), flags=re.IGNORECASE)
+    elif "subscribe" in low:
+        action = "clickText"
+        target = "Subscribe"
+    else:
+        m = re.match(r"^(?:tap|click|press)\s+(?:on\s+)?(.+)$", instruction.strip(), re.IGNORECASE)
+        target = (m.group(1) if m else instruction).strip()
+
+    item = {
+        "id": f"a11y_{int(time.time() * 1000)}_{len(_A11Y_QUEUE)}",
+        "action": action,
+        "target": target,
+        "value": value,
+        "ts": time.time(),
+    }
+    with _A11Y_LOCK:
+        _A11Y_QUEUE.append(item)
+        connected = (time.time() - _A11Y_LAST_SEEN) < 6.0 if _A11Y_LAST_SEEN > 0 else False
+    return {"ok": True, "queued": True, "connected": connected, "item": item}
+
+
 class KyrosHandler(BaseHTTPRequestHandler):
     server_version = f"KyrosV1/{APP_VERSION}"
     protocol_version = "HTTP/1.1"
@@ -273,6 +325,269 @@ class KyrosHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _read_hud_state(self) -> Dict[str, Any]:
+        wake_dir = Path.home() / ".kyros-wake"
+        state_file = wake_dir / "state"
+        ui_file = wake_dir / "ui_state.json"
+        exp_file = wake_dir / "hud_expanded"
+        paused = False
+        try:
+            paused = state_file.read_text(encoding="utf-8").strip().lower() == "paused"
+        except OSError:
+            pass
+        expanded = False
+        try:
+            expanded = exp_file.read_text(encoding="utf-8").strip() == "1"
+        except OSError:
+            pass
+        data: Dict[str, Any] = {"mode": "PAUSED" if paused else "IDLE", "you": "", "kyros": ""}
+        try:
+            raw = json.loads(ui_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                data.update(raw)
+        except Exception:
+            pass
+        if paused:
+            data["mode"] = "PAUSED"
+        elif str(data.get("mode", "")).upper() == "WAKE" and float(data.get("expires_at") or 0) > 0 and time.time() >= float(data["expires_at"]):
+            data["mode"] = "IDLE"
+        return {
+            "ok": True,
+            "mode": str(data.get("mode") or "IDLE").upper(),
+            "you": str(data.get("you") or ""),
+            "kyros": str(data.get("kyros") or ""),
+            "expanded": expanded,
+            "paused": paused,
+        }
+
+    def _toggle_hud_state(self, action: str) -> Dict[str, Any]:
+        wake_dir = Path.home() / ".kyros-wake"
+        wake_dir.mkdir(parents=True, exist_ok=True)
+        exp_file = wake_dir / "hud_expanded"
+        if action == "expand":
+            exp_file.write_text("1", encoding="utf-8")
+        elif action == "collapse":
+            exp_file.write_text("0", encoding="utf-8")
+        elif action == "expand_toggle":
+            cur = self._read_hud_state()["expanded"]
+            exp_file.write_text("0" if cur else "1", encoding="utf-8")
+        elif action == "pause_toggle":
+            ctl = Path.home() / "kyros-wake" / "kyros-wake.sh"
+            if ctl.is_file():
+                subprocess.run(["bash", str(ctl), "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+        return self._read_hud_state()
+
+    def _handle_hud_ask(self, body: Dict[str, Any]) -> None:
+        message = str(body.get("message") or "").strip()
+        if not message:
+            self._json({"ok": False, "error": "Message is required."}, status=400)
+            return
+        source = "voice" if str(body.get("source") or "voice").lower() == "voice" else "text"
+        trigger_tts = bool(body.get("tts", False)) and source == "voice"
+        settings = self.db.get_all_settings()
+
+        # Reuse or create the Voice & HUD conversation in SQLite
+        conv_id = str(body.get("conversation_id") or "").strip()
+        if not conv_id or not self.db.get_conversation(conv_id):
+            convs = self.db.list_conversations()
+            existing = next((c for c in convs if c.get("title") == "Voice & HUD"), None)
+            if existing:
+                conv_id = existing["id"]
+            else:
+                created = self.db.create_conversation(
+                    agent_id="maya",
+                    model_id="lfm2.5-230m",
+                )
+                conv_id = created["id"]
+
+        conv = self.db.get_conversation(conv_id) or {}
+        history = [
+            {"role": m["role"], "content": m["content"]}
+            for m in (conv.get("messages") or [])[-10:]
+        ]
+        self.db.add_message(conv_id, "user", message, meta={"source": source})
+
+        reply_text = ""
+        model_used = "lfm2.5-230m"
+        error_msg = ""
+
+        # 0. Safety & honesty gates for 3D games / purchases / Accessibility UI automation & Big Macros
+        low_hud = message.lower()
+        if any(w in low_hud for w in ("minecraft", "villager")) and "trade" in low_hud:
+            res_mc = invoke_tool("open_app", {"app": "minecraft"}, self.db, self.secret_store, self.roots)
+            reply_text = (
+                "Opened Minecraft if installed. Note: Android Accessibility cannot walk up to villagers "
+                "or play inside 3D OpenGL game worlds autonomously."
+                if res_mc.get("ok")
+                else "Android Accessibility cannot control 3D Minecraft villager trading inside the game world."
+            )
+            model_used = "safety-honesty"
+
+        elif any(w in low_hud for w in ("book rapido", "book a ride", "book cab", "purchase", "buy ", "confirm payment", "pay ", "order ")):
+            if "rapido" in low_hud:
+                invoke_tool("open_app", {"app": "rapido"}, self.db, self.secret_store, self.roots)
+            appr = self.db.create_approval(
+                "external_booking_or_purchase",
+                "Confirm ride booking, order, or purchase",
+                f"Blocked automatic checkout/order confirmation for: {message[:120]}",
+                {"message": message},
+            )
+            reply_text = (
+                f"Approval required before confirming any ride booking, order, or purchase ({appr['id']}). "
+                "I can prepare/open the app, but you must approve before confirming."
+            )
+            model_used = "approval-gate"
+
+        elif any(k in low_hud for k in ("setup editing project", "editing project", "alight motion", "capcut")):
+            steps_msg = []
+            # Multi-step hands-free macro: create study/editing task + open workspace/app
+            r_app = invoke_tool("open_app", {"app": "chrome" if "web" in low_hud else "files"}, self.db, self.secret_store, self.roots)
+            steps_msg.append(r_app.get("stdout") or "Prepared project workspace")
+            q_res = _enqueue_a11y_instruction("scrollDown")
+            steps_msg.append("Queued hands-free Accessibility layout scroll step")
+            reply_text = "Macro (Editing Project Setup) executed: " + " • ".join(steps_msg)
+            model_used = "macro:editing_project"
+
+        # 1. Deterministic safe Termux/tool commands
+        if not reply_text:
+            cmd = classify_chat_command(message)
+            if cmd:
+                if cmd["type"] == "blocked":
+                    reply_text = cmd["message"]
+                    model_used = "safety-policy"
+                else:
+                    tool_res = invoke_tool(cmd["tool_id"], cmd["params"], self.db, self.secret_store, self.roots)
+                    if tool_res.get("requires_approval"):
+                        appr = tool_res["approval"]
+                        reply_text = f"Approval required before executing {appr['action']}: {appr['consequence']}"
+                        model_used = "approval-gate"
+                    else:
+                        reply_text = _format_tool_reply(cmd["tool_id"], tool_res)
+                        model_used = f"tool:{cmd['tool_id']}"
+
+        # 1b. Accessibility UI automation (YouTube subscribe, click/tap/type/scroll/go home/back/screenshot/read screen)
+        if not reply_text and (
+            any(k in low_hud for k in ("go home", "go back", "recent apps", "scroll down", "scroll up", "swipe down", "swipe up", "take screenshot", "read screen", "read the screen", "lock screen"))
+            or re.match(r"^(?:tap|click|press|type|write|subscribe)\b", low_hud)
+            or ("youtube" in low_hud and "subscribe" in low_hud)
+        ):
+            if "youtube" in low_hud and "subscribe" in low_hud:
+                ch = re.sub(r".*subscribe(?:\s+to)?\s*", "", low_hud).replace("on youtube", "").strip()
+                if ch:
+                    artemis_execute_in_app_query("youtube", ch)
+                q_res = _enqueue_a11y_instruction("click Subscribe")
+                reply_text = (
+                    f"Opened YouTube{' for ' + ch if ch else ''} and queued Accessibility Subscribe tap."
+                    if q_res.get("connected")
+                    else f"Opened YouTube{' for ' + ch if ch else ''}. Enable Kyros Accessibility Service in Android Settings to auto-tap Subscribe."
+                )
+            elif "read screen" in low_hud or "read the screen" in low_hud:
+                txt = str(_A11Y_CONTEXT.get("text") or "").strip()
+                pkg = str(_A11Y_CONTEXT.get("package") or "")
+                reply_text = f"Screen ({pkg}): {txt[:260]}" if txt else "No screen context yet. Enable Kyros Accessibility Service in Android Settings."
+            else:
+                q_res = _enqueue_a11y_instruction(message)
+                act_name = q_res["item"]["action"]
+                reply_text = (
+                    f"Dispatched '{act_name}' to Kyros Accessibility Service."
+                    if q_res.get("connected")
+                    else f"Queued '{act_name}'. Enable Kyros Accessibility Service in Android Settings for live UI execution."
+                )
+            model_used = "accessibility:kyros"
+
+        # 2. Needle 3 offline device-action check (if running on 127.0.0.1:8085)
+        if not reply_text:
+            try:
+                needle_res = _call_needle_router(
+                    prompt=message,
+                    execute=True,
+                    confidence_threshold=0.45,
+                    protected_tools=["send_sms", "make_phone_call"],
+                )
+                if needle_res and needle_res.get("ok") and needle_res.get("routed") == "needle":
+                    if needle_res.get("requires_approval"):
+                        blocked = ", ".join(needle_res.get("blocked_tools") or ["device_action"])
+                        appr = self.db.create_approval(
+                            "needle_device_action",
+                            f"Execute Needle 3 action ({blocked})",
+                            f"Runs protected tool(s): {blocked} for prompt: {message[:120]}",
+                            {"prompt": message, "confidence_threshold": 0.45},
+                        )
+                        reply_text = f"Approval required before executing {blocked} ({appr['id']})."
+                        model_used = "approval-gate"
+                    else:
+                        first_err = str(((needle_res.get("results") or [{}])[0].get("output") or {}).get("error") or "")
+                        misrouted = "not in safe antigem allowlist" in first_err.lower() or "could not resolve app package" in first_err.lower()
+                        if not misrouted:
+                            reply_text = _format_needle_reply(needle_res)
+                            model_used = "needle3:device-action"
+            except Exception:
+                pass
+
+        # 3. Local offline LFM2.5-230M (127.0.0.1:8080/v1)
+        if not reply_text:
+            from .providers import stream_openai_compat_chat
+            lfm_prov = self.db.get_provider("local-lfm") or {}
+            base_url = str(lfm_prov.get("base_url") or "http://127.0.0.1:8080/v1")
+            sys_prompt = str(settings.get("system_prompt") or "")
+            msgs = list(history) + [{"role": "user", "content": message}]
+            deltas: List[str] = []
+            try:
+                for ev in stream_openai_compat_chat(
+                    base_url,
+                    "",
+                    "lfm2.5-230m",
+                    msgs,
+                    system_instruction=sys_prompt,
+                    provider_name="Local LFM2.5-230M",
+                    timeout=35.0,
+                ):
+                    if ev.get("type") == "delta" and ev.get("text"):
+                        deltas.append(str(ev["text"]))
+                    elif ev.get("type") == "done" and ev.get("text"):
+                        reply_text = str(ev["text"]).strip()
+                    elif ev.get("type") == "error":
+                        error_msg = str(ev.get("error") or "Local LFM2.5-230M error.")
+                if not reply_text and deltas:
+                    reply_text = "".join(deltas).strip()
+            except Exception as exc:
+                error_msg = f"Offline AI server (LFM2.5-230M) is not reachable: {exc}"
+
+        if not reply_text:
+            err = error_msg or "Offline AI server (LFM2.5-230M at 127.0.0.1:8080) is not running."
+            self.db.add_message(conv_id, "assistant", err, model_used="error", meta={"error": True, "source": source})
+            self._write_hud_exchange(message, err, mode="IDLE")
+            self._json({"ok": False, "error": err, "you": message, "kyros": err, "conversation_id": conv_id, "source": source}, status=503)
+            return
+
+        self.db.add_message(conv_id, "assistant", reply_text, model_used=model_used, meta={"source": source})
+        self._write_hud_exchange(message, reply_text, mode="IDLE")
+
+        if trigger_tts:
+            try:
+                subprocess.Popen(["termux-tts-speak", reply_text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            except Exception:
+                pass
+
+        self._json({
+            "ok": True,
+            "conversation_id": conv_id,
+            "source": source,
+            "model": model_used,
+            "you": message,
+            "kyros": reply_text,
+        })
+
+    def _write_hud_exchange(self, you_txt: str, kyros_txt: str, mode: str = "IDLE") -> None:
+        wake_dir = Path.home() / ".kyros-wake"
+        wake_dir.mkdir(parents=True, exist_ok=True)
+        ui_file = wake_dir / "ui_state.json"
+        payload = {"mode": mode, "you": you_txt, "kyros": kyros_txt, "ts": time.time(), "expires_at": 0.0}
+        try:
+            ui_file.write_text(json.dumps(payload), encoding="utf-8")
+        except OSError:
+            pass
+
     def _serve_static(self, raw_path: str) -> None:
         if raw_path.startswith("/creations/"):
             rel_c = raw_path[len("/creations/"):].lstrip("/")
@@ -299,6 +614,8 @@ class KyrosHandler(BaseHTTPRequestHandler):
             return
 
         rel = raw_path.lstrip("/") or "index.html"
+        if rel in ("mini", "kyros_popup.html"):
+            rel = "mini.html"
         candidate = (self.cfg.web_dir / rel).resolve()
         try:
             candidate.relative_to(self.cfg.web_dir.resolve())
@@ -369,6 +686,94 @@ class KyrosHandler(BaseHTTPRequestHandler):
             self._json({"ok": True, "authenticated": ok, "csrf_token": csrf if ok else ""})
             return
 
+        if path == "/api/hud/state" and method == "GET":
+            if not self._origin_is_safe():
+                self._error(403, "Cross-origin request blocked.")
+                return
+            self._json(self._read_hud_state())
+            return
+
+        if path == "/api/hud/toggle" and method == "POST":
+            if not self._origin_is_safe():
+                self._error(403, "Cross-origin request blocked.")
+                return
+            try:
+                body = self._read_json()
+            except ValueError:
+                body = {}
+            self._json(self._toggle_hud_state(str(body.get("action") or "expand_toggle")))
+            return
+
+        if path == "/api/hud/ask" and method == "POST":
+            if not self._origin_is_safe():
+                self._error(403, "Cross-origin request blocked.")
+                return
+            try:
+                body = self._read_json()
+            except ValueError as exc:
+                self._error(400, str(exc))
+                return
+            self._handle_hud_ask(body)
+            return
+
+        if path == "/api/accessibility/pending" and method == "GET":
+            if not self._origin_is_safe():
+                self._error(403, "Cross-origin request blocked.")
+                return
+            global _A11Y_LAST_SEEN
+            with _A11Y_LOCK:
+                _A11Y_LAST_SEEN = time.time()
+                items = list(_A11Y_QUEUE)
+                _A11Y_QUEUE.clear()
+            self._json({"ok": True, "actions": items})
+            return
+
+        if path == "/api/accessibility/context" and method == "POST":
+            if not self._origin_is_safe():
+                self._error(403, "Cross-origin request blocked.")
+                return
+            try:
+                body = self._read_json()
+            except ValueError:
+                body = {}
+            with _A11Y_LOCK:
+                _A11Y_LAST_SEEN = time.time()
+                _A11Y_CONTEXT["updated_at"] = time.time()
+                _A11Y_CONTEXT["package"] = str(body.get("package") or "")
+                _A11Y_CONTEXT["text"] = str(body.get("text") or "")
+            self._json({"ok": True})
+            return
+
+        if path == "/api/accessibility/result" and method == "POST":
+            if not self._origin_is_safe():
+                self._error(403, "Cross-origin request blocked.")
+                return
+            try:
+                body = self._read_json()
+            except ValueError:
+                body = {}
+            aid = str(body.get("id") or "")
+            if aid:
+                with _A11Y_LOCK:
+                    _A11Y_RESULTS[aid] = body
+            self._json({"ok": True})
+            return
+
+        if path == "/api/accessibility/queue" and method == "POST":
+            if not self._origin_is_safe():
+                self._error(403, "Cross-origin request blocked.")
+                return
+            try:
+                body = self._read_json()
+            except ValueError:
+                body = {}
+            inst = str(body.get("instruction") or "").strip()
+            if not inst:
+                self._error(400, "instruction is required")
+                return
+            self._json(_enqueue_a11y_instruction(inst))
+            return
+
         if path == "/api/auth/pair" and method == "POST":
             if not self._origin_is_safe():
                 self._error(403, "Cross-origin pairing blocked.")
@@ -433,6 +838,43 @@ class KyrosHandler(BaseHTTPRequestHandler):
 
         if path == "/api/device" and method == "GET":
             self._json(get_device_telemetry(self.roots[0] if self.roots else None))
+            return
+
+        if path == "/api/briefing" and method == "GET":
+            cls = str((query.get("class") or ["10"])[0])
+            st_data = db.get_study_overview(cls)
+            tasks = [t for t in (st_data.get("tasks") or []) if not t.get("done")][:6]
+            reminders = [r for r in (st_data.get("reminders") or []) if not r.get("delivered")][:4]
+            now = time.time()
+            if (now - float(_BRIEFING_NEWS_CACHE.get("ts") or 0.0)) > 900.0:
+                _BRIEFING_NEWS_CACHE["ts"] = now
+                def _bg_fetch_news() -> None:
+                    news_list: List[Dict[str, str]] = []
+                    st = "offline"
+                    try:
+                        import xml.etree.ElementTree as ET
+                        rss_url = "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en"
+                        req = urllib.request.Request(rss_url, headers={"User-Agent": "Kyros/1.0"})
+                        with urllib.request.urlopen(req, timeout=2.5) as resp:
+                            root = ET.fromstring(resp.read())
+                        for item in root.findall(".//item")[:4]:
+                            t_el = item.find("title")
+                            l_el = item.find("link")
+                            if t_el is not None and t_el.text:
+                                news_list.append({"title": t_el.text.strip(), "link": (l_el.text or "").strip() if l_el is not None else ""})
+                        st = "online" if news_list else "empty"
+                    except Exception:
+                        st = "offline"
+                    _BRIEFING_NEWS_CACHE["news"] = news_list
+                    _BRIEFING_NEWS_CACHE["status"] = st
+                threading.Thread(target=_bg_fetch_news, daemon=True).start()
+            self._json({
+                "ok": True,
+                "tasks": tasks,
+                "reminders": reminders,
+                "news": _BRIEFING_NEWS_CACHE.get("news") or [],
+                "news_status": _BRIEFING_NEWS_CACHE.get("status") or "offline",
+            })
             return
 
         if path == "/api/settings":

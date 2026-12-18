@@ -349,6 +349,39 @@ input[type="datetime-local"].text-input,input[type="date"].text-input,select.tex
   color:var(--ink-2);background:var(--glass-strong);border:1px solid var(--edge);outline:none;color-scheme:dark;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
+/* ---------- KYROS ENHANCED SKETCH ADDITIONS ---------- */
+body.neon-wake::after{
+  content:"";position:fixed;inset:0;z-index:99;pointer-events:none;border-radius:16px;
+  box-shadow:inset 0 0 26px rgba(32,200,245,.82), inset 0 0 6px #20C8F5;
+  animation:neonEdgePulse 1.4s ease-in-out infinite;
+}
+@keyframes neonEdgePulse{0%,100%{opacity:1}50%{opacity:.45}}
+
+.pull-handle{
+  display:flex;align-items:center;justify-content:center;gap:8px;
+  padding:5px 10px;margin:2px auto 6px;border-radius:999px;width:fit-content;
+  background:var(--glass);border:1px solid var(--edge);font-size:11px;color:var(--ink-2);
+  cursor:grab;touch-action:none;user-select:none;flex:none;
+}
+.pull-handle .grip{width:28px;height:3px;border-radius:999px;background:var(--edge-hi)}
+.chat-utility{
+  flex:none;padding:10px 12px;margin-bottom:8px;border-radius:20px;
+  display:flex;flex-direction:column;gap:8px;
+}
+.chat-utility[hidden]{display:none}
+.chat-screen.reading-mode .msg .bubble{font-size:16px;line-height:1.68;padding:14px 16px}
+.chat-screen.reading-mode .chat-log{padding:10px 6px 24px}
+
+.home-chats-strip{display:flex;flex-direction:column;gap:8px;margin-bottom:14px}
+.home-chat-item{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;text-align:left;
+  padding:11px 14px;border-radius:18px;background:var(--glass);border:1px solid var(--edge);
+}
+.home-chat-item:active{transform:scale(.99)}
+.brief-cols{display:grid;grid-template-columns:1fr;gap:10px;margin-top:8px}
+.brief-box{padding:10px 12px;border-radius:14px;background:rgba(0,0,0,.22);border:1px solid rgba(255,255,255,.07)}
+.brief-box h4{margin:0 0 6px;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:#20C8F5}
+
 body.reduced-blur .glass,
 body.reduced-blur .glass-ui,
 body.reduced-blur .tabbar{

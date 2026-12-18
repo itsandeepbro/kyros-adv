@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>KYROS • Enhanced HUD</title>
+  <style>
+    :root {
+      --bg: #07111F;
+      --glass: rgba(13, 27, 45, 0.90);
+      --glass-2: rgba(18, 36, 58, 0.94);
+      --neon: #20C8F5;
+      --violet: #987BFF;
+      --text: #F3F7FC;
+      --muted: #91A3B8;
+      --border: rgba(32, 200, 245, 0.36);
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      background: radial-gradient(circle at 50% 80%, rgba(32, 200, 245, 0.14), #07111F 68%);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    /* Blue Neon Screen Border when Wake Word triggers */
+    .edge-glow {
+      position: fixed; inset: 0; pointer-events: none; opacity: 0; z-index: 90;
+      transition: opacity 0.25s ease;
+      box-shadow: inset 0 0 26px rgba(32, 200, 245, 0.85), inset 0 0 5px #20C8F5;
+      border: 2px solid rgba(32, 200, 245, 0.7);
+      border-radius: 16px;
+    }
+    .edge-glow.active { opacity: 1; }
+
+    .hud-wrap {
+      position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%);
+      width: calc(100% - 20px); max-width: 440px;
+      display: flex; flex-direction: column; align-items: center; gap: 10px; z-index: 20;
+      transition: max-width 0.22s ease;
+    }
+    .hud-wrap.big { max-width: 96vw; height: calc(100dvh - 28px); justify-content: flex-end; }
+
+    .pill {
+      display: inline-flex; align-items: center; gap: 9px;
+      padding: 9px 15px; border-radius: 999px;
+      background: var(--glass); border: 1px solid var(--border);
+      backdrop-filter: blur(16px);
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55), 0 0 16px rgba(32, 200, 245, 0.22);
+      cursor: pointer; touch-action: none;
+    }
+    .pill.active { border-color: var(--neon); box-shadow: 0 0 26px rgba(32, 200, 245, 0.65); }
+    .pill.paused .pill-dot { background: #64748b; box-shadow: none; }
+    .pill-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--neon); box-shadow: 0 0 10px var(--neon); }
+    .pill-title { font-size: 13px; font-weight: 700; }
+    .pill-state {
+      font-size: 10.5px; font-weight: 700; letter-spacing: 0.7px; color: var(--neon);
+      padding: 2px 8px; border-radius: 999px; background: rgba(32, 200, 245, 0.14); border: 1px solid rgba(32, 200, 245, 0.3);
+    }
+
+    .card {
+      width: 100%; border-radius: 20px; background: var(--glass-2);
+      border: 1px solid var(--border); backdrop-filter: blur(20px);
+      box-shadow: 0 18px 46px rgba(0, 0, 0, 0.72);
+      padding: 13px 14px; display: none; flex-direction: column; gap: 9px;
+      max-height: 82dvh;
+    }
+    .card.open { display: flex; }
+    .hud-wrap.big .card.open { flex: 1; }
+
+    .card-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      border-bottom: 1px solid rgba(32, 200, 245, 0.16); padding-bottom: 8px; flex-wrap: wrap;
+    }
+    .card-brand { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 700; color: var(--neon); letter-spacing: 1px; }
+    .card-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+    .btn-mini {
+      background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(32, 200, 245, 0.28);
+      color: var(--text); font-size: 11px; font-weight: 600; padding: 4px 9px; border-radius: 999px; cursor: pointer;
+    }
+    .btn-mini.on { background: rgba(32, 200, 245, 0.22); border-color: var(--neon); color: var(--neon); }
+
+    .view-html { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; flex: 1; min-height: 0; }
+    .view-3d {
+      display: none; flex-direction: column; align-items: center; justify-content: center;
+      padding: 10px; border-radius: 16px; background: rgba(7, 17, 31, 0.7); border: 1px solid rgba(32, 200, 245, 0.22);
+      min-height: 190px; flex: 1;
+    }
+    .view-3d.active { display: flex; }
+    .view-html.hidden { display: none; }
+
+    .msg-line {
+      font-size: 13.5px; line-height: 1.45; padding: 8px 10px; border-radius: 14px;
+      background: rgba(7, 17, 31, 0.65); border: 1px solid rgba(255, 255, 255, 0.06); word-break: break-word;
+    }
+    .msg-label { font-weight: 700; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.6px; margin-right: 6px; }
+    .msg-label.you { color: var(--neon); }
+    .msg-label.kyros { color: var(--violet); }
+
+    .macro-row { display: flex; gap: 6px; overflow-x: auto; padding: 2px 0; }
+    .macro-row::-webkit-scrollbar { display: none; }
+    .hint { font-size: 10.5px; color: var(--muted); text-align: center; }
+  </style>
+</head>
+<body>
+  <div id="edgeGlow" class="edge-glow"></div>
+
+  <div id="hudWrap" class="hud-wrap">
+    <div id="hudCard" class="card">
+      <div class="card-head">
+        <div class="card-brand">
+          <span>◈ KYROS HUD</span>
+          <span id="cardState" class="pill-state">IDLE</span>
+        </div>
+        <div class="card-actions">
+          <button id="btnViewMode" class="btn-mini" type="button" title="Switch HTML / 3D Mode">3D Mode</button>
+          <button id="btnBigWin" class="btn-mini" type="button" title="Toggle Big Window">Big</button>
+          <button id="btnHandsFree" class="btn-mini" type="button" title="Small pop-up hands-free mode">Stop Touch</button>
+          <button id="btnPause" class="btn-mini" type="button">Pause</button>
+          <button id="btnCollapse" class="btn-mini" type="button">✕</button>
+        </div>
+      </div>
+
+      <div id="viewHtml" class="view-html">
+        <div class="msg-line"><span class="msg-label you">you:</span><span id="youText">(say "Kyros")</span></div>
+        <div class="msg-line"><span class="msg-label kyros">kyros:</span><span id="kyrosText">How can I assist you, sir?</span></div>
+      </div>
+
+      <div id="view3d" class="view-3d">
+        <canvas id="hud3dCanvas" width="210" height="170"></canvas>
+        <div class="hint" id="hud3dCaption">3D Hologram Mode • Offline LFM2.5-230M</div>
+      </div>
+
+      <div class="macro-row">
+        <button class="btn-mini" type="button" onclick="runQuick('setup editing project')">Setup Editing</button>
+        <button class="btn-mini" type="button" onclick="runQuick('read screen')">Read Screen</button>
+        <button class="btn-mini" type="button" onclick="runQuick('open youtube')">YouTube</button>
+        <button class="btn-mini" type="button" onclick="runQuick('go home')">Go Home</button>
+      </div>
+
+      <form id="hudForm" style="display:flex;gap:8px;align-items:center">
+        <input id="hudInput" type="text" placeholder="Ask Kyros (LFM2.5-230M / Needle 3)..." autocomplete="off"
+          style="flex:1;min-width:0;padding:8px 12px;border-radius:999px;border:1px solid rgba(32,200,245,0.3);background:rgba(7,17,31,0.75);color:#F3F7FC;font-size:13px;outline:none" />
+        <button id="hudSend" class="btn-mini on" type="submit" style="padding:8px 14px">Send</button>
+      </form>
+      <div id="hudHint" class="hint">Hold pill to open Chat • Stop Touch shrinks HUD</div>
+    </div>
+
+    <button id="hudPill" class="pill" type="button" aria-label="Hold to open Chat">
+      <span class="pill-dot"></span>
+      <span id="pillTitle" class="pill-title">Chat on</span>
+      <span id="pillState" class="pill-state">IDLE</span>
+    </button>
+  </div>
+
+  <script>
+    (function () {
+      const pill = document.getElementById("hudPill");
+      const pillTitle = document.getElementById("pillTitle");
+      const card = document.getElementById("hudCard");
+      const edgeGlow = document.getElementById("edgeGlow");
+      const pillState = document.getElementById("pillState");
+      const cardState = document.getElementById("cardState");
+      const youText = document.getElementById("youText");
+      const kyrosText = document.getElementById("kyrosText");
+      const btnCollapse = document.getElementById("btnCollapse");
+      const btnPause = document.getElementById("btnPause");
+      const btnBigWin = document.getElementById("btnBigWin");
+      const btnViewMode = document.getElementById("btnViewMode");
+      const btnHandsFree = document.getElementById("btnHandsFree");
+      const hudWrap = document.getElementById("hudWrap");
+      const hudForm = document.getElementById("hudForm");
+      const hudInput = document.getElementById("hudInput");
+      const hudSend = document.getElementById("hudSend");
+      const hudHint = document.getElementById("hudHint");
+      const viewHtml = document.getElementById("viewHtml");
+      const view3d = document.getElementById("view3d");
+      const c3d = document.getElementById("hud3dCanvas");
+
+      let expanded = false;
+      let is3d = false;
+      let isBig = new URLSearchParams(location.search).get("big") === "1";
+      let stopTouch = false;
+      let dragging = false;
+      let moved = false;
+      let startY = 0;
+      let startBottom = 14;
+      let holdTimer = 0;
+
+      if (isBig) {
+        hudWrap.classList.add("big");
+        btnBigWin.classList.add("on");
+      }
+
+      // Lightweight 3D Canvas particle orb for 3D Mode
+      let rot = 0;
+      function draw3d() {
+        if (is3d && !document.hidden) {
+          const ctx = c3d.getContext("2d");
+          const w = c3d.width, h = c3d.height;
+          ctx.clearRect(0, 0, w, h);
+          const N = 160, cx = w / 2, cy = h / 2, R = 60;
+          rot += 0.025;
+          for (let i = 0; i < N; i++) {
+            const y = 1 - (i / (N - 1)) * 2;
+            const r = Math.sqrt(1 - y * y);
+            const theta = i * 2.39996 + rot;
+            const x = Math.cos(theta) * r;
+            const z = Math.sin(theta) * r;
+            const alpha = Math.max(0.15, (z + 1.2) / 2.2);
+            ctx.fillStyle = z > 0 ? `rgba(32,200,245,${alpha})` : `rgba(152,123,255,${alpha * 0.7})`;
+            ctx.beginPath();
+            ctx.arc(cx + x * R, cy + y * R, z > 0 ? 2.1 : 1.3, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        requestAnimationFrame(draw3d);
+      }
+      requestAnimationFrame(draw3d);
+
+      function applyState(data) {
+        const mode = String(data.mode || "IDLE").toUpperCase();
+        const isActive = ["WAKE", "LISTENING", "THINKING", "SPEAKING", "EXECUTING"].includes(mode);
+        const isPaused = mode === "PAUSED";
+        expanded = Boolean(data.expanded) || isBig;
+
+        pillState.textContent = mode;
+        cardState.textContent = mode;
+        pill.classList.toggle("active", isActive);
+        pill.classList.toggle("paused", isPaused);
+        edgeGlow.classList.toggle("active", ["WAKE", "LISTENING"].includes(mode));
+        card.classList.toggle("open", expanded && !stopTouch);
+        btnPause.textContent = isPaused ? "Resume" : "Pause";
+        pillTitle.textContent = stopTouch ? "Stop touching screen • Listening" : "Chat on";
+
+        if (data.you) youText.textContent = data.you;
+        if (data.kyros) kyrosText.textContent = data.kyros;
+      }
+
+      async function poll() {
+        if (document.hidden) return;
+        try {
+          const res = await fetch("/api/hud/state", { cache: "no-store" });
+          if (res.ok) applyState(await res.json());
+        } catch (_) {}
+      }
+
+      async function postToggle(action) {
+        try {
+          const res = await fetch("/api/hud/toggle", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action }),
+          });
+          if (res.ok) applyState(await res.json());
+        } catch (_) {}
+      }
+
+      btnBigWin.addEventListener("click", () => {
+        isBig = !isBig;
+        hudWrap.classList.toggle("big", isBig);
+        btnBigWin.classList.toggle("on", isBig);
+        if (window.KyrosNative?.setPopupMode) KyrosNative.setPopupMode(isBig ? "big" : "card");
+      });
+
+      btnViewMode.addEventListener("click", () => {
+        is3d = !is3d;
+        btnViewMode.classList.toggle("on", is3d);
+        btnViewMode.textContent = is3d ? "HTML Mode" : "3D Mode";
+        view3d.classList.toggle("active", is3d);
+        viewHtml.classList.toggle("hidden", is3d);
+      });
+
+      btnHandsFree.addEventListener("click", () => {
+        stopTouch = !stopTouch;
+        btnHandsFree.classList.toggle("on", stopTouch);
+        card.classList.toggle("open", !stopTouch);
+        pillTitle.textContent = stopTouch ? "Stop touching screen • Listening" : "Chat on";
+        if (window.KyrosNative?.setPopupMode) KyrosNative.setPopupMode(stopTouch ? "small" : "card");
+      });
+
+      // Hold-to-Open Chat Area + Drag Pill
+      pill.addEventListener("pointerdown", (e) => {
+        dragging = true;
+        moved = false;
+        startY = e.clientY;
+        startBottom = parseInt(getComputedStyle(hudWrap).bottom, 10) || 14;
+        clearTimeout(holdTimer);
+        holdTimer = setTimeout(() => {
+          stopTouch = false;
+          if (window.KyrosNative?.setPopupMode) KyrosNative.setPopupMode("card");
+          postToggle("expand");
+        }, 380);
+      });
+      window.addEventListener("pointermove", (e) => {
+        if (!dragging) return;
+        const dy = startY - e.clientY;
+        if (Math.abs(dy) > 6) {
+          moved = true;
+          clearTimeout(holdTimer);
+          const next = Math.max(10, Math.min(window.innerHeight - 90, startBottom + dy));
+          hudWrap.style.bottom = next + "px";
+        }
+      });
+      window.addEventListener("pointerup", () => {
+        clearTimeout(holdTimer);
+        if (dragging && !moved) {
+          stopTouch = false;
+          postToggle("expand_toggle");
+        }
+        dragging = false;
+      });
+
+      btnCollapse.addEventListener("click", () => {
+        isBig = false;
+        hudWrap.classList.remove("big");
+        btnBigWin.classList.remove("on");
+        if (window.KyrosNative?.setPopupMode) KyrosNative.setPopupMode("card");
+        postToggle("collapse");
+      });
+      btnPause.addEventListener("click", () => postToggle("pause_toggle"));
+
+      window.runQuick = function (txt) {
+        hudInput.value = txt;
+        hudForm.dispatchEvent(new Event("submit"));
+      };
+
+      hudForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const msg = hudInput.value.trim();
+        if (!msg) return;
+        hudInput.value = "";
+        hudSend.disabled = true;
+        youText.textContent = msg;
+        kyrosText.textContent = "Thinking (Offline / Needle 3)...";
+        pillState.textContent = "THINKING";
+        cardState.textContent = "THINKING";
+        try {
+          const res = await fetch("/api/hud/ask", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ message: msg, source: "voice", tts: true }),
+          });
+          const data = await res.json();
+          kyrosText.style.color = !res.ok || !data.ok ? "#f87171" : "";
+          kyrosText.textContent = data.kyros || data.error || "No response.";
+          hudHint.textContent = `Model: ${data.model || "lfm2.5-230m"} • source: ${data.source || "voice"}`;
+        } catch (_) {
+          kyrosText.style.color = "#f87171";
+          kyrosText.textContent = "Cannot reach KYROS backend (127.0.0.1:8765).";
+        } finally {
+          hudSend.disabled = false;
+          poll();
+        }
+      });
+
+      poll();
+      setInterval(poll, 450);
+    })();
+  </script>
+</body>
+</html>
