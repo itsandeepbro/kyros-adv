@@ -254,37 +254,112 @@ def send_sms(phone_number: str, message: str) -> Dict[str, Any]:
     return {"ok": res["ok"], "phone_number": num, **res}
 
 
-@needle_tool(triggers=[r"\bcall\s+\+?\d+\b", r"\bmake\s+(a\s+)?(phone\s+)?call\b", r"\bdial\b"])
-def make_phone_call(phone_number: str) -> Dict[str, Any]:
-    """Initiate a phone call to the specified phone number."""
-    num = str(phone_number or "").strip()
-    if not num:
-        return {"ok": False, "error": "phone_number is required"}
-    res = _run_cmd(["termux-telephony-call", num], timeout=10.0)
-    return {"ok": res["ok"], "phone_number": num, **res}
+@needle_tool(triggers=[r"\bcall\s+[a-z0-9+._\s-]+\b", r"\bmake\s+(?:a\s+)?(?:phone\s+)?call\b", r"\bdial\b", r"\bring\s+[a-z0-9+._\s-]+\b"])
+def make_phone_call(phone_number: str = "", contact_name: str = "") -> Dict[str, Any]:
+    """Initiate a phone call to a phone number or saved contact name."""
+    raw_target = str(phone_number or contact_name or "").strip()
+    if not raw_target:
+        return {"ok": False, "error": "Please provide a phone number or contact name to call."}
+
+    digits = re.sub(r"[^0-9+]", "", raw_target)
+    resolved_name = ""
+    # Treat non-numeric target or short word as a contact name lookup
+    if len(re.sub(r"\D", "", digits)) < 3:
+        c_res = search_contacts(raw_target)
+        matches = c_res.get("data") if isinstance(c_res, dict) else None
+        if isinstance(matches, list) and matches:
+            first = matches[0]
+            resolved_name = str(first.get("name") or raw_target)
+            digits = re.sub(r"[^0-9+]", "", str(first.get("phone") or first.get("number") or ""))
+        if len(re.sub(r"\D", "", digits)) < 3:
+            return {
+                "ok": False,
+                "needs_contact": True,
+                "contact_query": raw_target,
+                "error": f"No phone number saved for '{raw_target}'. Say 'save contact {raw_target} <number>' or say the phone number digits.",
+            }
+
+    tel_uri = f"tel:{digits}"
+    launch_intent_url = f"intent:{digits}#Intent;scheme=tel;action=android.intent.action.DIAL;end"
+
+    res = _run_cmd(["termux-telephony-call", digits], timeout=10.0)
+    if res.get("ok"):
+        return {
+            **res,
+            "ok": True,
+            "phone_number": digits,
+            "contact_name": resolved_name,
+            "method": "termux-telephony-call",
+            "open_url": tel_uri,
+            "launch_intent_url": launch_intent_url,
+        }
+
+    # Fallback: launch Android Call / Dial activity cleanly via am start
+    am_bin = "termux-am" if _resolve_bin("termux-am") else "am"
+    am_res = _run_cmd([am_bin, "start", "--user", "0", "-a", "android.intent.action.DIAL", "-d", tel_uri], timeout=8.0)
+    return {
+        "ok": bool(am_res.get("ok")) or bool(tel_uri),
+        "phone_number": digits,
+        "contact_name": resolved_name,
+        "method": "android_dialer_fallback",
+        "open_url": tel_uri,
+        "launch_intent_url": launch_intent_url,
+        "termux_error": res.get("stderr") or res.get("error") or "",
+        "stderr": am_res.get("stderr", ""),
+        "stdout": am_res.get("stdout", "") or f"Dialing {resolved_name or digits} ({digits})",
+    }
+
+
+def _kyros_db_path() -> Path:
+    env_p = os.environ.get("KYROS_DB_PATH", "").strip()
+    if env_p:
+        return Path(env_p)
+    return Path(__file__).resolve().parent.parent / "data" / "kyros_v1.db"
+
+
+@needle_tool(triggers=[r"\b(?:save|add|store)\s+(?:new\s+)?(?:contact|number)\b"])
+def save_contact(name: str, phone_number: str) -> Dict[str, Any]:
+    """Save a contact name and phone number locally in KYROS SQLite contacts for voice calling."""
+    try:
+        from backend.database import KyrosDatabase
+        db = KyrosDatabase(_kyros_db_path())
+        rec = db.upsert_contact(name=name, phone=phone_number)
+        return {"ok": True, "contact": rec, "stdout": f"Saved contact {rec['name']} -> {rec['phone']}"}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
 
 
 @needle_tool(triggers=[r"\bcontact(s)?\b", r"\bfind\s+number\b", r"\bphonebook\b"])
 def search_contacts(query: str = "") -> Dict[str, Any]:
-    """Search Android contacts by name or phone number."""
-    res = _parse_json_output(_run_cmd(["termux-contact-list"], timeout=10.0))
-    if not res.get("ok"):
-        return res
-    contacts = res.get("data")
-    q = str(query or "").strip().lower()
-    if isinstance(contacts, list) and q:
-        filtered = [
-            c for c in contacts
-            if isinstance(c, dict) and (
-                q in str(c.get("name", "")).lower() or q in str(c.get("number", "")).lower()
-            )
-        ]
-        res["data"] = filtered[:25]
-        res["total_matches"] = len(filtered)
-    elif isinstance(contacts, list):
-        res["data"] = contacts[:25]
-        res["total_matches"] = len(contacts)
-    return res
+    """Search local KYROS contacts and Android Termux contacts by name or phone number."""
+    q = str(query or "").strip()
+    local_matches: List[Dict[str, Any]] = []
+    try:
+        from backend.database import KyrosDatabase
+        db = KyrosDatabase(_kyros_db_path())
+        for c in db.find_contacts(q):
+            local_matches.append({"name": c["name"], "number": c["phone"], "phone": c["phone"], "source": "kyros_db"})
+    except Exception:
+        pass
+
+    termux_matches: List[Dict[str, Any]] = []
+    res = _parse_json_output(_run_cmd(["termux-contact-list"], timeout=6.0))
+    contacts = res.get("data") if res.get("ok") else None
+    low_q = q.lower()
+    if isinstance(contacts, list):
+        for c in contacts:
+            if not isinstance(c, dict):
+                continue
+            if not low_q or low_q in str(c.get("name", "")).lower() or low_q in str(c.get("number", "")).lower():
+                termux_matches.append({**c, "source": "termux-api"})
+
+    combined = (local_matches + termux_matches)[:25]
+    return {
+        "ok": True,
+        "data": combined,
+        "total_matches": len(combined),
+        "termux_contact_note": "" if res.get("ok") else (res.get("stderr") or res.get("stdout") or "Termux:ContactList unavailable"),
+    }
 
 
 @needle_tool(triggers=[r"\bgps\b", r"\blocation\b", r"\bwhere\s+am\s+i\b", r"\bcoordinates\b"])
@@ -483,6 +558,7 @@ ALL_DEVICE_TOOLS = [
     get_recent_sms,
     send_sms,
     make_phone_call,
+    save_contact,
     search_contacts,
     get_gps_location,
     speak_tts,

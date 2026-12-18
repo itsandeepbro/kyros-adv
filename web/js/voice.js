@@ -18,6 +18,8 @@ let wakeRecognition = null;
 let wakeStream = null;
 let lastWakeTriggerAt = 0;
 let activeAudio = null;
+let lastSpokenText = "";
+let lastSpokenEndedAt = 0;
 
 export function configureVoice({ settings, onSendQuery }) {
   if (settings) voiceSettings = settings;
@@ -118,14 +120,88 @@ function playAudioBase64(b64, mimeType = "audio/mpeg") {
   });
 }
 
+function encodeWav16k(floatChunks, inputRate) {
+  let totalLen = 0;
+  for (const c of floatChunks) totalLen += c.length;
+  const merged = new Float32Array(totalLen);
+  let off = 0;
+  for (const c of floatChunks) {
+    merged.set(c, off);
+    off += c.length;
+  }
+  const targetRate = 16000;
+  const ratio = inputRate > targetRate ? inputRate / targetRate : 1;
+  const outLen = Math.max(1, Math.floor(merged.length / ratio));
+  const pcmBytes = outLen * 2;
+  const buf = new ArrayBuffer(44 + pcmBytes);
+  const v = new DataView(buf);
+  const wrStr = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  wrStr(0, "RIFF");
+  v.setUint32(4, 36 + pcmBytes, true);
+  wrStr(8, "WAVE");
+  wrStr(12, "fmt ");
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true);
+  v.setUint32(24, targetRate, true);
+  v.setUint32(28, targetRate * 2, true);
+  v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true);
+  wrStr(36, "data");
+  v.setUint32(40, pcmBytes, true);
+  let pos = 44;
+  for (let i = 0; i < outLen; i++) {
+    const idx = Math.min(merged.length - 1, Math.floor(i * ratio));
+    const s = Math.max(-1, Math.min(1, merged[idx]));
+    v.setInt16(pos, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    pos += 2;
+  }
+  return new Uint8Array(buf);
+}
+
+function uint8ToBase64(bytes) {
+  let bin = "";
+  const step = 8192;
+  for (let i = 0; i < bytes.length; i += step) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(bin);
+}
+
+function isEchoOfLastSpeech(text) {
+  const clean = String(text || "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+  if (!clean) return false;
+  if (Date.now() - lastSpokenEndedAt > 7000) return false;
+  const spoken = lastSpokenText.toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+  if (!spoken) return false;
+  const words = clean.split(" ");
+  if (clean === spoken) return true;
+  if (words.length <= 2 && spoken.includes(clean) && !["yes", "no", "battery", "home", "back"].includes(clean)) return true;
+  return false;
+}
+
+export function playSfx(kind = "wake") {
+  try {
+    const a = new Audio(`/api/sfx?kind=${encodeURIComponent(kind)}`);
+    a.volume = 0.7;
+    a.play().catch(() => {});
+  } catch {}
+}
+
 export async function speakResponse(rawText, { forceSpeak = false } = {}) {
   if (!forceSpeak && !voiceSettings.voice_response) return false;
   const clean = sanitizeSpeechText(rawText);
   if (!clean) return false;
 
+  lastSpokenText = clean;
+  const markDone = (ok) => {
+    lastSpokenEndedAt = Date.now();
+    return ok;
+  };
+
   const mode = voiceSettings.voice_engine_mode || "auto";
   if (mode === "browser_only") {
-    return await speakBrowser(clean);
+    return markDone(await speakBrowser(clean));
   }
 
   try {
@@ -134,15 +210,15 @@ export async function speakResponse(rawText, { forceSpeak = false } = {}) {
       body: { text: clean, client_online: navigator.onLine },
     });
     if (res.audio_base64) {
-      const played = await playAudioBase64(res.audio_base64, res.mime_type || "audio/mpeg");
-      if (played) return true;
+      const played = await playAudioBase64(res.audio_base64, res.mime_type || "audio/wav");
+      if (played) return markDone(true);
     }
     if (res.fallback === "browser" || !res.ok) {
-      return await speakBrowser(clean);
+      return markDone(await speakBrowser(clean));
     }
-    return Boolean(res.ok);
+    return markDone(Boolean(res.ok));
   } catch {
-    return await speakBrowser(clean);
+    return markDone(await speakBrowser(clean));
   }
 }
 
@@ -188,15 +264,88 @@ async function ensureMicPermission() {
   }
 }
 
-export async function recordAudioAndTranscribe({ maxMs = 6000, signal = null } = {}) {
+export async function recordAudioAndTranscribe({ maxMs = 6500, silenceMs = 1200, signal = null, autoStopSilence = true } = {}) {
   stopSpeaking();
-  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+  if (!navigator.mediaDevices?.getUserMedia) {
     return await runOfflineStt(maxMs);
   }
   let stream = null;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+    });
   } catch {
+    return await runOfflineStt(maxMs);
+  }
+
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (AudioCtx) {
+    const ctx = new AudioCtx();
+    const src = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(4096, 1, 1);
+    const chunks = [];
+    let speechStarted = false;
+    let silentForMs = 0;
+    let settled = false;
+
+    return await new Promise((resolve, reject) => {
+      const finish = async () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(maxTimer);
+        try { proc.disconnect(); } catch {}
+        try { src.disconnect(); } catch {}
+        stream.getTracks().forEach((t) => t.stop());
+        const rate = ctx.sampleRate || 48000;
+        try { await ctx.close(); } catch {}
+        try {
+          if (!chunks.length) {
+            resolve({ ok: false, text: "", engine: "whisper.cpp" });
+            return;
+          }
+          const wav = encodeWav16k(chunks, rate);
+          const sttRes = await runOfflineStt(maxMs, { audio_base64: uint8ToBase64(wav), mime_type: "audio/wav" });
+          if (sttRes.ok && isEchoOfLastSpeech(sttRes.text)) {
+            resolve({ ok: false, text: "", engine: sttRes.engine });
+            return;
+          }
+          resolve(sttRes);
+        } catch (err) {
+          reject(err);
+        }
+      };
+
+      const maxTimer = setTimeout(finish, maxMs);
+      if (signal) {
+        signal.addEventListener("abort", finish, { once: true });
+      }
+
+      proc.onaudioprocess = (ev) => {
+        const ch = ev.inputBuffer.getChannelData(0);
+        const copy = new Float32Array(ch.length);
+        copy.set(ch);
+        chunks.push(copy);
+        if (autoStopSilence) {
+          let sum = 0;
+          for (let i = 0; i < copy.length; i++) sum += copy[i] * copy[i];
+          const rms = Math.sqrt(sum / copy.length);
+          const chunkMs = (copy.length / (ctx.sampleRate || 48000)) * 1000;
+          if (rms > 0.018) {
+            speechStarted = true;
+            silentForMs = 0;
+          } else if (speechStarted) {
+            silentForMs += chunkMs;
+            if (silentForMs >= silenceMs) finish();
+          }
+        }
+      };
+      src.connect(proc);
+      proc.connect(ctx.destination);
+    });
+  }
+
+  if (typeof MediaRecorder === "undefined") {
+    stream.getTracks().forEach((t) => t.stop());
     return await runOfflineStt(maxMs);
   }
   const mimeType = MediaRecorder.isTypeSupported("audio/webm")
@@ -238,10 +387,7 @@ export async function recordAudioAndTranscribe({ maxMs = 6000, signal = null } =
       try {
         const blob = new Blob(chunks, { type: rec.mimeType || "audio/webm" });
         const buf = await blob.arrayBuffer();
-        const bytes = new Uint8Array(buf);
-        let bin = "";
-        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-        const b64 = btoa(bin);
+        const b64 = uint8ToBase64(new Uint8Array(buf));
         resolve(await runOfflineStt(maxMs, { audio_base64: b64, mime_type: blob.type || "audio/webm" }));
       } catch (err) {
         reject(err);
@@ -253,9 +399,14 @@ export async function recordAudioAndTranscribe({ maxMs = 6000, signal = null } =
 
 export async function captureVoiceTurn({ onInterim = null, timeoutMs = 12000 } = {}) {
   stopSpeaking();
+  const elapsed = Date.now() - lastSpokenEndedAt;
+  if (elapsed < 450) {
+    await new Promise((r) => setTimeout(r, 450 - elapsed));
+  }
   const mode = voiceSettings.voice_engine_mode || "auto";
   if (isOfflineSpeechMode()) {
-    return await runOfflineStt(timeoutMs);
+    if (onInterim) onInterim("Recording offline via Whisper.cpp…");
+    return await recordAudioAndTranscribe({ maxMs: Math.min(8000, timeoutMs), silenceMs: 1100 });
   }
 
   const micOk = await ensureMicPermission();
@@ -264,7 +415,7 @@ export async function captureVoiceTurn({ onInterim = null, timeoutMs = 12000 } =
     if (mode === "browser_only") {
       throw new Error(micOk ? "Browser SpeechRecognition is unsupported on this browser." : "Microphone permission denied.");
     }
-    return await runOfflineStt(timeoutMs);
+    return await recordAudioAndTranscribe({ maxMs: Math.min(8000, timeoutMs), silenceMs: 1100 });
   }
 
   return await new Promise((resolve, reject) => {
@@ -298,7 +449,7 @@ export async function captureVoiceTurn({ onInterim = null, timeoutMs = 12000 } =
         settled = true;
         clearTimeout(timer);
         try {
-          resolve(await runOfflineStt(timeoutMs));
+          resolve(await recordAudioAndTranscribe({ maxMs: 7000, silenceMs: 1100 }));
         } catch (err) {
           reject(err);
         }
@@ -318,13 +469,13 @@ export async function captureVoiceTurn({ onInterim = null, timeoutMs = 12000 } =
       settled = true;
       clearTimeout(timer);
       const out = finalBuf.trim();
-      if (out) {
+      if (out && !isEchoOfLastSpeech(out)) {
         resolve({ ok: true, text: out, engine: "browser" });
         return;
       }
       if (mode !== "browser_only") {
         try {
-          resolve(await runOfflineStt(timeoutMs));
+          resolve(await recordAudioAndTranscribe({ maxMs: 7000, silenceMs: 1100 }));
         } catch (err) {
           reject(err);
         }
@@ -338,7 +489,7 @@ export async function captureVoiceTurn({ onInterim = null, timeoutMs = 12000 } =
     } catch {
       settled = true;
       clearTimeout(timer);
-      runOfflineStt(timeoutMs).then(resolve).catch(reject);
+      recordAudioAndTranscribe({ maxMs: 7000, silenceMs: 1100 }).then(resolve).catch(reject);
     }
   });
 }
@@ -521,6 +672,7 @@ function bootWakeRecognizer() {
     for (let i = ev.resultIndex; i < ev.results.length; i++) {
       if (!ev.results[i].isFinal) continue;
       const text = (ev.results[i][0]?.transcript || "").trim();
+      if (isEchoOfLastSpeech(text)) continue;
       const matched = matchWakeWord(text);
       if (matched.matched) {
         const now = Date.now();
@@ -595,8 +747,8 @@ export function refreshVoiceIndicators() {
     sum.textContent = "Browser Web Speech only";
   } else {
     sum.textContent = navigator.onLine
-      ? "Auto · Browser online / Termux Speech & TTS offline"
-      : "Auto (Currently Offline · Termux Speech & TTS active)";
+      ? "Auto · Whisper.cpp / Browser online · Piper J.A.R.V.I.S."
+      : "Auto (Offline · Whisper.cpp STT + Piper J.A.R.V.I.S. active)";
   }
 }
 

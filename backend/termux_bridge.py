@@ -9,9 +9,13 @@ import os
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -281,6 +285,117 @@ def run_termux_tts_speak(text: str, engine: str = "", pitch: Optional[float] = N
     return {"ok": res["ok"], "source": "termux-tts-speak", "stderr": res.get("stderr", ""), "exit_code": res["exit_code"]}
 
 
+def _find_whisper_cli() -> Optional[str]:
+    env_bin = os.environ.get("KYROS_WHISPER_CLI", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for cand in (
+        Path.home() / "whisper.cpp" / "build" / "bin" / "whisper-cli",
+        Path.home() / "whisper.cpp" / "bin" / "whisper-cli",
+        Path.home() / "whisper.cpp" / "main",
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return shutil.which("whisper-cli")
+
+
+def _find_whisper_model() -> Optional[Path]:
+    env_m = os.environ.get("KYROS_WHISPER_MODEL", "").strip()
+    if env_m and Path(env_m).is_file():
+        return Path(env_m)
+    models_root = Path.home() / "models"
+    if models_root.is_dir():
+        preferred = (
+            "ggml-tiny.en-q5_1.bin",
+            "ggml-tiny.en.bin",
+            "ggml-base.en-q5_1.bin",
+            "ggml-tiny.bin",
+            "ggml-base.bin",
+        )
+        for name in preferred:
+            cand = models_root / name
+            if cand.is_file():
+                return cand
+        for child in sorted(models_root.glob("ggml-*.bin")):
+            if child.is_file():
+                return child
+    return None
+
+
+def _clean_whisper_transcript(raw: str) -> str:
+    txt = str(raw or "")
+    # Strip Whisper non-speech marker tags and timestamps
+    txt = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", txt)
+    txt = " ".join(txt.split()).strip()
+    if txt.lower() in ("you", "thank you", "thanks", "bye", "hmm", "uh"):
+        # Single-word idle noise hallucinations from whisper on near-silence
+        return txt if len(txt) > 3 else ""
+    return txt
+
+
+def transcribe_wav_whisper(wav_path: Path, timeout: float = 12.0) -> Dict[str, Any]:
+    """Transcribe a 16kHz WAV file offline using whisper-server (:8086) or whisper-cli."""
+    if not wav_path.is_file():
+        return {"ok": False, "text": "", "error": "WAV audio file not found."}
+
+    whisper_url = os.environ.get("KYROS_WHISPER_SERVER_URL", "http://127.0.0.1:8086/inference")
+    # 1. Try resident whisper-server for sub-second latency
+    try:
+        parsed = urllib.request.urlparse(whisper_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 8086
+        with socket.create_connection((host, port), timeout=0.15):
+            pass
+        boundary = f"----KyrosWhisper{uuid.uuid4().hex}"
+        wav_bytes = wav_path.read_bytes()
+        parts: List[bytes] = []
+        for k, v in (
+            ("temperature", "0.0"),
+            ("temperature_inc", "0.2"),
+            ("response_format", "json"),
+        ):
+            parts.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8")
+            )
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{wav_path.name}\"\r\nContent-Type: audio/wav\r\n\r\n".encode("utf-8")
+            + wav_bytes
+            + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        )
+        payload = b"".join(parts)
+        req = urllib.request.Request(
+            whisper_url,
+            data=payload,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            obj = json.loads(resp.read().decode("utf-8", "replace"))
+        txt = _clean_whisper_transcript(obj.get("text") or "")
+        if txt:
+            return {"ok": True, "text": txt, "source": "whisper.cpp"}
+        return {"ok": False, "text": "", "error": "Whisper heard no speech."}
+    except Exception:
+        pass
+
+    # 2. Fallback to whisper-cli subprocess
+    cli = _find_whisper_cli()
+    model = _find_whisper_model()
+    if cli and model:
+        res = _run_argv(
+            [cli, "-m", str(model), "-f", str(wav_path), "-nt", "-np", "-t", "4", "-l", "en"],
+            timeout=max(12.0, timeout),
+        )
+        if res.get("ok"):
+            txt = _clean_whisper_transcript(res.get("stdout") or "")
+            if txt:
+                return {"ok": True, "text": txt, "source": "whisper.cpp-cli"}
+            return {"ok": False, "text": "", "error": "Whisper CLI heard no speech."}
+        return {"ok": False, "text": "", "error": res.get("stderr") or "whisper-cli failed."}
+
+    return {"ok": False, "text": "", "error": "whisper.cpp server/CLI or ggml model not installed."}
+
+
 def _find_vosk_model_dir() -> Optional[Path]:
     env_dir = os.environ.get("KYROS_VOSK_MODEL", "").strip()
     if env_dir and Path(env_dir).is_dir():
@@ -293,33 +408,46 @@ def _find_vosk_model_dir() -> Optional[Path]:
     return None
 
 
-def transcribe_audio_blob(audio_bytes: bytes, mime_type: str = "audio/webm") -> Dict[str, Any]:
-    """Transcribe an uploaded audio blob locally using Vosk (from ~/models/) when installed."""
+def transcribe_audio_blob(audio_bytes: bytes, mime_type: str = "audio/wav") -> Dict[str, Any]:
+    """Transcribe an uploaded audio blob locally using whisper.cpp first, then Vosk fallback."""
     if not audio_bytes:
         return {"ok": False, "text": "", "error": "Empty audio payload."}
 
-    vmodel_dir = _find_vosk_model_dir()
-    if not vmodel_dir:
-        return {
-            "ok": False,
-            "text": "",
-            "error": "Vosk model not found in ~/models/ and Termux:API STT was not used. Install a vosk-* model in ~/models/ or grant Termux:API Mic permission.",
-        }
+    low_mime = (mime_type or "").lower()
+    ext = ".wav" if "wav" in low_mime else (".ogg" if "ogg" in low_mime else ".webm")
+    if ext != ".wav" and audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
+        ext = ".wav"
 
-    ext = ".wav" if "wav" in mime_type else (".ogg" if "ogg" in mime_type else ".webm")
     with tempfile.TemporaryDirectory(prefix="kyros_stt_") as tmpdir:
         in_path = Path(tmpdir) / f"input{ext}"
         in_path.write_bytes(audio_bytes)
         wav_path = in_path
         if ext != ".wav":
+            sox_exe = shutil.which("sox")
             ffmpeg_exe = shutil.which("ffmpeg")
-            if not ffmpeg_exe:
-                return {"ok": False, "text": "", "error": "ffmpeg is required to decode non-WAV audio for local Vosk STT."}
             converted = Path(tmpdir) / "input.wav"
-            conv_res = _run_argv([ffmpeg_exe, "-y", "-i", str(in_path), "-ar", "16000", "-ac", "1", str(converted)], timeout=12.0)
-            if not conv_res["ok"] or not converted.is_file():
-                return {"ok": False, "text": "", "error": conv_res.get("stderr") or "Failed converting audio to WAV."}
-            wav_path = converted
+            if ffmpeg_exe:
+                conv_res = _run_argv([ffmpeg_exe, "-y", "-i", str(in_path), "-ar", "16000", "-ac", "1", str(converted)], timeout=12.0)
+                if conv_res["ok"] and converted.is_file():
+                    wav_path = converted
+            elif sox_exe and ext == ".ogg":
+                conv_res = _run_argv([sox_exe, str(in_path), "-r", "16000", "-c", "1", "-b", "16", str(converted)], timeout=10.0)
+                if conv_res["ok"] and converted.is_file():
+                    wav_path = converted
+            if wav_path != converted:
+                return {
+                    "ok": False,
+                    "text": "",
+                    "error": f"Audio format {ext} requires WAV input or ffmpeg installed for conversion.",
+                }
+
+        w_res = transcribe_wav_whisper(wav_path)
+        if w_res.get("ok") or "heard no speech" in str(w_res.get("error") or "").lower():
+            return w_res
+
+        vmodel_dir = _find_vosk_model_dir()
+        if not vmodel_dir:
+            return w_res
 
         try:
             import wave
@@ -336,15 +464,192 @@ def transcribe_audio_blob(audio_bytes: bytes, mime_type: str = "audio/webm") -> 
                 txt = str(final_obj.get("text") or "").strip()
                 if txt:
                     return {"ok": True, "text": txt, "source": "vosk"}
-                return {"ok": False, "text": "", "error": "Vosk heard no recognizable speech."}
+                return {"ok": False, "text": "", "error": "Heard no recognizable speech."}
         except ImportError:
-            return {
-                "ok": False,
-                "text": "",
-                "error": "Python `vosk` package is not installed. Use Termux:API speech-to-text or install vosk.",
-            }
+            return w_res
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "text": "", "error": f"Vosk STT failed: {exc}"}
+            return {"ok": False, "text": "", "error": f"Local STT failed: {exc}"}
+
+
+def _find_piper_setup() -> Tuple[Optional[str], Optional[Path], Optional[Path]]:
+    piper_bin = shutil.which("piper")
+    voices_dir = Path(os.environ.get("PIPER_VOICE_PATH") or (Path.home() / "piper-voices"))
+    model_path: Optional[Path] = None
+    if voices_dir.is_dir():
+        for name in ("en_GB-alan-medium.onnx", "en_GB-northern_english_male-medium.onnx", "en_US-ryan-medium.onnx"):
+            cand = voices_dir / name
+            if cand.is_file():
+                model_path = cand
+                break
+        if model_path is None:
+            for cand in sorted(voices_dir.glob("*.onnx")):
+                if cand.is_file():
+                    model_path = cand
+                    break
+    return piper_bin, (voices_dir if voices_dir.is_dir() else None), model_path
+
+
+def ensure_scifi_sfx(sfx_dir: Optional[Path] = None) -> Dict[str, Path]:
+    """Generate clean procedural Sci-Fi J.A.R.V.I.S. SFX WAVs via SoX if not cached yet."""
+    target_dir = sfx_dir or (Path.home() / ".kyros-wake" / "sfx")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    sox_exe = shutil.which("sox")
+    specs: Dict[str, List[List[str]]] = {
+        "wake": [
+            ["-n", "-r", "22050", "-c", "1", "-b", "16", "__P1__", "synth", "0.08", "sine", "880", "fade", "q", "0.008", "0.08", "0.02", "gain", "-11"],
+            ["-n", "-r", "22050", "-c", "1", "-b", "16", "__P2__", "synth", "0.14", "sine", "1318.5", "fade", "q", "0.008", "0.14", "0.045", "gain", "-10"],
+        ],
+        "thinking": [
+            ["-n", "-r", "22050", "-c", "1", "-b", "16", "__P1__", "synth", "0.06", "sine", "1046.5", "fade", "q", "0.005", "0.06", "0.02", "gain", "-13"],
+            ["-n", "-r", "22050", "-c", "1", "-b", "16", "__P2__", "synth", "0.07", "sine", "1567.9", "fade", "q", "0.005", "0.07", "0.025", "gain", "-13"],
+        ],
+        "done": [
+            ["-n", "-r", "22050", "-c", "1", "-b", "16", "__P1__", "synth", "0.07", "sine", "783.99", "fade", "q", "0.005", "0.07", "0.02", "gain", "-13"],
+            ["-n", "-r", "22050", "-c", "1", "-b", "16", "__P2__", "synth", "0.12", "sine", "1174.66", "fade", "q", "0.008", "0.12", "0.045", "gain", "-12"],
+        ],
+        "error": [
+            ["-n", "-r", "22050", "-c", "1", "-b", "16", "__P1__", "synth", "0.09", "sine", "349.2", "fade", "q", "0.005", "0.09", "0.02", "gain", "-11"],
+            ["-n", "-r", "22050", "-c", "1", "-b", "16", "__P2__", "synth", "0.12", "sine", "261.6", "fade", "q", "0.005", "0.12", "0.04", "gain", "-11"],
+        ],
+    }
+    out_paths: Dict[str, Path] = {}
+    for kind, parts in specs.items():
+        final_wav = target_dir / f"{kind}.wav"
+        out_paths[kind] = final_wav
+        if final_wav.is_file() and final_wav.stat().st_size > 1000:
+            continue
+        if not sox_exe:
+            continue
+        with tempfile.TemporaryDirectory(prefix="kyros_sfx_") as tmp:
+            t1 = Path(tmp) / "p1.wav"
+            t2 = Path(tmp) / "p2.wav"
+            a1 = [x.replace("__P1__", str(t1)) for x in parts[0]]
+            a2 = [x.replace("__P2__", str(t2)) for x in parts[1]]
+            r1 = _run_argv([sox_exe, *a1], timeout=4.0)
+            r2 = _run_argv([sox_exe, *a2], timeout=4.0)
+            if r1["ok"] and r2["ok"] and t1.is_file() and t2.is_file():
+                _run_argv([sox_exe, str(t1), str(t2), str(final_wav)], timeout=4.0)
+    return out_paths
+
+
+def synthesize_piper_wav(text: str, out_wav: Path, jarvis_fx: bool = True) -> Dict[str, Any]:
+    """Synthesize offline J.A.R.V.I.S.-style young-man speech via Piper (`en_GB-alan-medium`) + SoX FX."""
+    clean = re.sub(r"```[\s\S]*?```", " code block omitted. ", text or "")
+    clean = re.sub(r"https?://\S+", "", clean)
+    clean = " ".join(re.sub(r"[`*_#>~|•◈⚡★↗]", " ", clean).split()).strip()[:750]
+    if not clean:
+        return {"ok": False, "error": "Text is required for Piper TTS."}
+
+    piper_bin, voices_dir, model_path = _find_piper_setup()
+    if not piper_bin or not voices_dir or not model_path:
+        return {"ok": False, "error": "Piper binary or en_GB-alan-medium.onnx not found in ~/piper-voices."}
+
+    model_stem = model_path.stem
+    sample_rate = 22050
+    cfg_json = Path(str(model_path) + ".json")
+    if cfg_json.is_file():
+        try:
+            sample_rate = int((json.loads(cfg_json.read_text(encoding="utf-8")).get("audio") or {}).get("sample_rate") or 22050)
+        except Exception:
+            sample_rate = 22050
+
+    env = dict(os.environ)
+    env["PIPER_VOICE_PATH"] = str(voices_dir)
+    sox_exe = shutil.which("sox")
+
+    with tempfile.TemporaryDirectory(prefix="kyros_piper_") as tmp:
+        raw_path = Path(tmp) / "speech.f32"
+        try:
+            # Termux piper-tts-cli outputs 32-bit little-endian IEEE float PCM
+            proc = subprocess.run(
+                [piper_bin, "-m", model_stem, "-f", str(raw_path), "--", clean],
+                capture_output=True,
+                env=env,
+                timeout=20.0,
+                check=False,
+            )
+            if proc.returncode != 0 or not raw_path.is_file() or raw_path.stat().st_size == 0:
+                err_txt = (proc.stderr or b"").decode("utf-8", "replace").strip()
+                return {"ok": False, "error": err_txt or "Piper produced empty audio."}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"Piper synthesis failed: {exc}"}
+
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        if sox_exe:
+            fx_args = (
+                ["gain", "-7", "highpass", "90", "compand", "0.02,0.12", "-60,-60,-22,-10,0,-3", "treble", "+2.5", "tempo", "1.06", "pitch", "-35", "reverb", "10", "40", "30", "0", "norm", "-2"]
+                if jarvis_fx
+                else ["gain", "-5", "norm", "-2"]
+            )
+            conv = _run_argv(
+                [sox_exe, "-t", "raw", "-r", str(sample_rate), "-e", "floating-point", "-b", "32", "-c", "1", str(raw_path), "-e", "signed-integer", "-b", "16", "-c", "1", str(out_wav), *fx_args],
+                timeout=12.0,
+            )
+            if conv["ok"] and out_wav.is_file():
+                return {"ok": True, "engine": "piper", "voice": model_stem, "wav_path": str(out_wav)}
+
+        # Pure Python float32 -> int16 WAV fallback if SoX is unavailable
+        import struct
+        import wave
+        raw_bytes = raw_path.read_bytes()
+        n_samples = len(raw_bytes) // 4
+        floats = struct.unpack(f"<{n_samples}f", raw_bytes[: n_samples * 4])
+        pcm16 = struct.pack(f"<{n_samples}h", *(max(-32767, min(32767, int(f * 28000))) for f in floats))
+        with wave.open(str(out_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(pcm16)
+        return {"ok": True, "engine": "piper", "voice": model_stem, "wav_path": str(out_wav)}
+
+
+def synthesize_piper_tts(text: str, jarvis_fx: bool = True) -> Dict[str, Any]:
+    """Synthesize J.A.R.V.I.S.-style Piper WAV audio as base64 for /api/tts."""
+    with tempfile.TemporaryDirectory(prefix="kyros_piper_api_") as tmp:
+        out_wav = Path(tmp) / "reply.wav"
+        res = synthesize_piper_wav(text, out_wav, jarvis_fx=jarvis_fx)
+        if not res.get("ok") or not out_wav.is_file():
+            return res
+        wav_bytes = out_wav.read_bytes()
+        return {
+            "ok": True,
+            "engine": "piper",
+            "voice": res.get("voice", "en_GB-alan-medium"),
+            "mime_type": "audio/wav",
+            "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+        }
+
+
+def play_wav_sync(wav_path: Path, timeout: float = 25.0) -> bool:
+    """Play a WAV file cleanly via PulseAudio OpenSL_ES_sink (blocking until playback completes)."""
+    if not wav_path.is_file():
+        return False
+    subprocess.run(["pulseaudio", "--start", "--exit-idle-time=-1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    paplay = shutil.which("paplay")
+    play_bin = shutil.which("play")
+    if paplay:
+        cmd = [paplay, "--device=OpenSL_ES_sink", str(wav_path)]
+    elif play_bin:
+        cmd = [play_bin, "-q", str(wav_path)]
+    else:
+        return False
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def get_voice_capabilities() -> Dict[str, Any]:
+    piper_bin, _, piper_model = _find_piper_setup()
+    return {
+        "whisper_cli": bool(_find_whisper_cli()),
+        "whisper_model": str(_find_whisper_model() or ""),
+        "piper_bin": bool(piper_bin),
+        "piper_model": str(piper_model or ""),
+        "vosk_model": str(_find_vosk_model_dir() or ""),
+        "sox": bool(shutil.which("sox")),
+    }
 
 
 def synthesize_edge_tts(text: str, voice: str = "en-IN-PrabhatNeural") -> Dict[str, Any]:

@@ -680,18 +680,26 @@ class KyrosV1Tests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(raw)["text"], "hello kairos")
 
-        # 3. POST /api/tts online edge-tts -> offline termux-tts-speak -> browser fallback
-        with patch("backend.server.synthesize_edge_tts", return_value={"ok": True, "engine": "edge-tts", "audio_base64": "SUQz", "mime_type": "audio/mpeg"}):
+        # 3. POST /api/tts prefers local Piper J.A.R.V.I.S. voice, with edge-tts -> termux-tts-speak -> browser fallback
+        with patch("backend.server.synthesize_piper_tts", return_value={"ok": True, "engine": "piper", "voice": "en_GB-alan-medium", "mime_type": "audio/wav", "audio_base64": "UklGRg=="}):
+            st, _, raw = self._req("/api/tts", "POST", {"text": "Systems online, sir.", "client_online": False}, headers=auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["engine"], "piper")
+
+        with patch("backend.server.synthesize_piper_tts", return_value={"ok": False, "error": "disabled"}), \
+             patch("backend.server.synthesize_edge_tts", return_value={"ok": True, "engine": "edge-tts", "audio_base64": "SUQz", "mime_type": "audio/mpeg"}):
             st, _, raw = self._req("/api/tts", "POST", {"text": "Good morning sir.", "client_online": True}, headers=auth)
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(raw)["engine"], "edge-tts")
 
-        with patch("backend.server.run_termux_tts_speak", return_value={"ok": True, "source": "termux-tts-speak", "exit_code": 0}):
+        with patch("backend.server.synthesize_piper_tts", return_value={"ok": False, "error": "disabled"}), \
+             patch("backend.server.run_termux_tts_speak", return_value={"ok": True, "source": "termux-tts-speak", "exit_code": 0}):
             st, _, raw = self._req("/api/tts", "POST", {"text": "Offline ready.", "client_online": False}, headers=auth)
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(raw)["engine"], "termux-tts-speak")
 
-        with patch("backend.server.synthesize_edge_tts", return_value={"ok": False, "error": "missing"}):
+        with patch("backend.server.synthesize_piper_tts", return_value={"ok": False, "error": "disabled"}), \
+             patch("backend.server.synthesize_edge_tts", return_value={"ok": False, "error": "missing"}):
             st, _, raw = self._req("/api/tts", "POST", {"text": "Fallback.", "client_online": True}, headers=auth)
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(raw)["fallback"], "browser")
@@ -737,10 +745,11 @@ class KyrosV1Tests(unittest.TestCase):
         self.assertIn("termux-speech-to-text", res_stt["error"].lower())
 
         fake_b64 = base64.b64encode(b"RIFF....WAVE").decode("ascii")
-        with patch("backend.termux_bridge._find_vosk_model_dir", return_value=None):
+        with patch("backend.termux_bridge.transcribe_wav_whisper", return_value={"ok": False, "text": "", "error": "whisper missing"}), \
+             patch("backend.termux_bridge._find_vosk_model_dir", return_value=None):
             st, _, raw = self._req("/api/stt", "POST", {"audio_base64": fake_b64, "mime_type": "audio/wav"}, headers=auth)
         self.assertEqual(st, 200)
-        self.assertIn("vosk", json.loads(raw)["error"].lower())
+        self.assertFalse(json.loads(raw)["ok"])
 
         # 2. Git repo safety guardrails & status
         self.assertTrue(is_safe_git_path("backend/server.py"))
@@ -884,6 +893,46 @@ class KyrosV1Tests(unittest.TestCase):
 
         st, _, _ = self._req(f"/api/agents/{ag_obj['id']}", "DELETE", headers=auth)
         self.assertEqual(st, 200)
+
+    def test_contacts_calling_sfx_and_needle_relevance(self):
+        from backend.needle_router import _is_tool_relevant
+        from backend.providers import is_chat_capable_model
+
+        # 1. Needle relevance filter blocks casual utterances from triggering GPS/sensors
+        self.assertFalse(_is_tool_relevant("how", "get_gps_location"))
+        self.assertFalse(_is_tool_relevant("hi how are you", "get_gps_location"))
+        self.assertTrue(_is_tool_relevant("what is my gps location", "get_gps_location"))
+        self.assertTrue(_is_tool_relevant("call mom", "make_phone_call"))
+
+        # 2. Non-chat models (-tts / -image) excluded from chat selection
+        self.assertFalse(is_chat_capable_model("gemini-3.8-flash-lite-tts"))
+        self.assertFalse(is_chat_capable_model("gemini-2.5-flash-image"))
+        self.assertTrue(is_chat_capable_model("gemini-4-hydrogen"))
+
+        # 3. Sci-Fi SFX endpoint serves valid RIFF/WAVE bytes
+        with urllib.request.urlopen(f"{self.base}/api/sfx?kind=wake", timeout=5) as sfx_resp:
+            self.assertEqual(sfx_resp.status, 200)
+            self.assertEqual(sfx_resp.headers.get("Content-Type"), "audio/wav")
+            wav_bytes = sfx_resp.read()
+            self.assertEqual(wav_bytes[:4], b"RIFF")
+
+        # 4. Save contact + hands-free call approval flow via /api/hud/ask
+        st, _, r_save = self._req("/api/hud/ask", "POST", {"message": "save contact Mom 9876543210", "source": "voice"})
+        self.assertEqual(st, 200)
+        self.assertIn("9876543210", json.loads(r_save)["kyros"])
+
+        st, _, r_call = self._req("/api/hud/ask", "POST", {"message": "call mom", "source": "voice"})
+        self.assertEqual(st, 200)
+        d_call = json.loads(r_call)
+        self.assertEqual(d_call["model"], "approval-gate")
+        self.assertIn("9876543210", d_call["kyros"])
+
+        with patch("backend.server.make_phone_call", return_value={"ok": True, "phone_number": "9876543210", "contact_name": "Mom", "method": "termux-telephony-call"}):
+            st, _, r_yes = self._req("/api/hud/ask", "POST", {"message": "yes", "source": "voice"})
+        self.assertEqual(st, 200)
+        d_yes = json.loads(r_yes)
+        self.assertEqual(d_yes["model"], "approval-executed")
+        self.assertIn("Calling Mom", d_yes["kyros"])
 
 
 if __name__ == "__main__":

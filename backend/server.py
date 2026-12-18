@@ -61,17 +61,24 @@ from .study_importer import (
 from .termux_bridge import (
     _read_meminfo,
     _read_storage,
+    ensure_scifi_sfx,
     execute_allowlisted_command,
     get_device_telemetry,
     get_tts_engines,
+    get_voice_capabilities,
     inspect_command_plan,
+    play_wav_sync,
     probe_termux_api,
     run_termux_api,
     run_termux_speech_to_text,
     run_termux_tts_speak,
     synthesize_edge_tts,
+    synthesize_piper_tts,
+    synthesize_piper_wav,
     transcribe_audio_blob,
 )
+from .device_tools import make_phone_call
+from .providers import is_chat_capable_model
 from .web_search import run_web_search
 
 APP_VERSION = "1.0.0-termux"
@@ -411,9 +418,27 @@ class KyrosHandler(BaseHTTPRequestHandler):
         model_used = "lfm2.5-230m"
         error_msg = ""
 
-        # 0. Safety & honesty gates for 3D games / purchases / Accessibility UI automation & Big Macros
-        low_hud = message.lower()
-        if any(w in low_hud for w in ("minecraft", "villager")) and "trade" in low_hud:
+        # 0. Hands-free voice/HUD pending approval confirmation ("yes", "confirm", "no", "cancel")
+        low_hud = message.lower().strip()
+        clean_ack = re.sub(r"[^a-z\s]", "", low_hud).strip()
+        pending_appr = self.db.get_latest_pending_approval()
+        if pending_appr and clean_ack in ("yes", "yeah", "yep", "confirm", "approve", "approved", "do it", "proceed", "ok", "okay"):
+            rec = self.db.consume_approval(pending_appr["id"], approve=True)
+            if rec:
+                exec_res = self._execute_approved_record(rec)
+                if rec["action"] == "make_phone_call":
+                    who = exec_res.get("contact_name") or exec_res.get("phone_number") or "number"
+                    reply_text = f"Approved. Calling {who} now, sir." if exec_res.get("ok") else (exec_res.get("error") or "Call could not be started.")
+                else:
+                    reply_text = f"Approved and executed {rec['action']}, sir."
+                model_used = "approval-executed"
+        elif pending_appr and clean_ack in ("no", "nope", "cancel", "deny", "stop", "abort", "dont"):
+            self.db.consume_approval(pending_appr["id"], approve=False)
+            reply_text = f"Cancelled {pending_appr['action']}, sir."
+            model_used = "approval-cancelled"
+
+        # 0b. Safety & honesty gates for 3D games / purchases / Accessibility UI automation & Big Macros
+        if not reply_text and any(w in low_hud for w in ("minecraft", "villager")) and "trade" in low_hud:
             res_mc = invoke_tool("open_app", {"app": "minecraft"}, self.db, self.secret_store, self.roots)
             reply_text = (
                 "Opened Minecraft if installed. Note: Android Accessibility cannot walk up to villagers "
@@ -459,7 +484,10 @@ class KyrosHandler(BaseHTTPRequestHandler):
                     tool_res = invoke_tool(cmd["tool_id"], cmd["params"], self.db, self.secret_store, self.roots)
                     if tool_res.get("requires_approval"):
                         appr = tool_res["approval"]
-                        reply_text = f"Approval required before executing {appr['action']}: {appr['consequence']}"
+                        if appr.get("action") == "make_phone_call":
+                            reply_text = f"{appr['summary']}. Say 'yes' or tap Approve to place the call, sir."
+                        else:
+                            reply_text = f"Approval required before executing {appr['action']}: {appr['consequence']}"
                         model_used = "approval-gate"
                     else:
                         reply_text = _format_tool_reply(cmd["tool_id"], tool_res)
@@ -530,6 +558,8 @@ class KyrosHandler(BaseHTTPRequestHandler):
             lfm_prov = self.db.get_provider("local-lfm") or {}
             base_url = str(lfm_prov.get("base_url") or "http://127.0.0.1:8080/v1")
             sys_prompt = str(settings.get("system_prompt") or "")
+            if source == "voice":
+                sys_prompt = f"{sys_prompt} Answer concisely in 1 to 3 crisp spoken sentences without markdown bullets.".strip()
             msgs = list(history) + [{"role": "user", "content": message}]
             deltas: List[str] = []
             try:
@@ -565,7 +595,12 @@ class KyrosHandler(BaseHTTPRequestHandler):
 
         if trigger_tts:
             try:
-                subprocess.Popen(["termux-tts-speak", reply_text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                tmp_wav = Path.home() / ".kyros-wake" / "hud_reply.wav"
+                p_res = synthesize_piper_wav(reply_text, tmp_wav, jarvis_fx=True)
+                if p_res.get("ok"):
+                    play_wav_sync(tmp_wav)
+                else:
+                    subprocess.Popen(["termux-tts-speak", reply_text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             except Exception:
                 pass
 
@@ -684,6 +719,29 @@ class KyrosHandler(BaseHTTPRequestHandler):
         if path == "/api/auth/status" and method == "GET":
             ok, csrf = self.sessions.check_request(self.headers, require_csrf=False)
             self._json({"ok": True, "authenticated": ok, "csrf_token": csrf if ok else ""})
+            return
+
+        if path == "/api/sfx" and method == "GET":
+            if not self._origin_is_safe():
+                self._error(403, "Cross-origin request blocked.")
+                return
+            kind = str((query.get("kind") or ["wake"])[0]).strip().lower()
+            if kind not in ("wake", "thinking", "done", "error"):
+                kind = "wake"
+            sfx_map = ensure_scifi_sfx()
+            wav_p = sfx_map.get(kind)
+            if not wav_p or not wav_p.is_file():
+                self._error(404, "SFX unavailable")
+                return
+            data = wav_p.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
             return
 
         if path == "/api/hud/state" and method == "GET":
@@ -1167,6 +1225,7 @@ class KyrosHandler(BaseHTTPRequestHandler):
         if path == "/api/voice/status" and method == "GET":
             tapi = probe_termux_api()
             eng = get_tts_engines()
+            caps = get_voice_capabilities()
             settings = db.get_all_settings()
             self._json({
                 "ok": True,
@@ -1175,6 +1234,7 @@ class KyrosHandler(BaseHTTPRequestHandler):
                 "termux_stt_available": tapi["speech_to_text"]["installed"],
                 "termux_tts_available": tapi["tts_speak"]["installed"],
                 "tts_engines": eng.get("engines") or [],
+                **caps,
             })
             return
 
@@ -1219,6 +1279,12 @@ class KyrosHandler(BaseHTTPRequestHandler):
             client_online = bool(body.get("client_online", True))
             mode = str(settings.get("voice_engine_mode") or "auto")
             voice_name = str(body.get("voice") or "en-IN-PrabhatNeural")
+            # Primary offline/Sci-Fi J.A.R.V.I.S. neural voice via installed Piper (en_GB-alan-medium)
+            if mode != "browser_only":
+                piper_res = synthesize_piper_tts(text, jarvis_fx=True)
+                if piper_res.get("ok"):
+                    self._json(piper_res)
+                    return
             if client_online and mode != "force_termux":
                 edge_res = synthesize_edge_tts(text, voice=voice_name)
                 if edge_res.get("ok"):
@@ -1692,6 +1758,11 @@ class KyrosHandler(BaseHTTPRequestHandler):
             res = run_termux_api(str(payload.get("action") or ""), payload.get("params") or {})
             self.db.log_audit("termux_api", str(payload.get("action") or ""), "approved", "ok" if res.get("ok") else "error")
             return res
+        if action == "make_phone_call":
+            p = payload.get("params") or {}
+            res = make_phone_call(phone_number=str(p.get("phone_number") or ""), contact_name=str(p.get("contact_name") or ""))
+            self.db.log_audit("telephony", "call_approved", str(p.get("phone_number") or ""), "ok" if res.get("ok") else "error")
+            return res
         if action == "needle_device_action":
             res = _call_needle_router(
                 prompt=str(payload.get("prompt") or ""),
@@ -1733,6 +1804,8 @@ class KyrosHandler(BaseHTTPRequestHandler):
         agent_id = str(body.get("agent_id") or settings.get("active_agent") or "maya")
         model_id = str(body.get("model_id") or settings.get("active_model") or "gemini-4-hydrogen")
         provider = str(body.get("provider") or settings.get("active_provider") or "gemini")
+        if provider == "gemini" and not is_chat_capable_model(model_id):
+            model_id = "gemini-4-hydrogen"
         lower_msg = message.lower()
         is_research_cmd = lower_msg.startswith("/research ") or lower_msg.startswith("/search ")
         research_mode = bool(body.get("research")) or agent_id == "research" or is_research_cmd
@@ -2060,6 +2133,19 @@ def _format_tool_reply(tool_id: str, tool_res: Dict[str, Any]) -> str:
         )
     if tool_id == "artemis_torch" and isinstance(out, dict):
         return f"Flashlight turned {'on' if out.get('enabled') else 'off'} offline."
+    if tool_id == "save_contact" and isinstance(out, dict):
+        c = out.get("contact") or {}
+        return f"Saved contact {c.get('name')} ({c.get('phone')}) offline for voice calling."
+    if tool_id == "search_contacts" and isinstance(out, dict):
+        items = out.get("data") or []
+        if not items:
+            return out.get("termux_contact_note") or "No matching contacts saved yet. Say 'save contact Name 9876543210' to add one."
+        return "Contacts:\n" + "\n".join(f"- {c.get('name')}: {c.get('phone') or c.get('number')}" for c in items[:10])
+    if tool_id == "open_dialer" and isinstance(out, dict):
+        return out.get("stdout") or f"Opened phone dialer for {out.get('phone_number')}."
+    if tool_id == "make_phone_call" and isinstance(out, dict):
+        who = out.get("contact_name") or out.get("phone_number") or "number"
+        return f"Calling {who} ({out.get('phone_number')}) via {out.get('method', 'telephony')}."
     if tool_id == "repo_status" and isinstance(out, dict):
         commits = "\n".join(out.get("recent_commits") or [])
         blocked = out.get("blocked_files") or []

@@ -45,6 +45,7 @@ from .termux_bridge import (
     run_termux_api,
     termux_api_requires_approval,
 )
+from .device_tools import make_phone_call, save_contact, search_contacts
 from .web_search import run_web_search
 
 BLOCKED_SHELL_RE = re.compile(
@@ -651,6 +652,68 @@ def invoke_tool(
         )
         return {"ok": True, "tool": tool_id, "output": res}
 
+    # --- Contacts & Offline Phone Call Automation ---
+    if tool_id == "save_contact":
+        res = save_contact(str(params.get("name") or ""), str(params.get("phone_number") or ""))
+        db.log_audit("contacts", "save", str(params.get("name") or "")[:60], "ok" if res.get("ok") else "error")
+        return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "")}
+
+    if tool_id == "search_contacts":
+        res = search_contacts(str(params.get("query") or ""))
+        return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "")}
+
+    if tool_id == "open_dialer" or tool_id == "make_phone_call":
+        target = str(params.get("target") or params.get("phone_number") or params.get("contact_name") or "").strip()
+        if not target:
+            return {"ok": False, "tool": tool_id, "error": "Phone number or contact name is required."}
+        # Resolve number/contact first without placing the call
+        digits = re.sub(r"[^0-9+]", "", target)
+        resolved_name = ""
+        if len(re.sub(r"\D", "", digits)) < 3:
+            c_res = search_contacts(target)
+            matches = c_res.get("data") if isinstance(c_res, dict) else None
+            if isinstance(matches, list) and matches:
+                first = matches[0]
+                resolved_name = str(first.get("name") or target)
+                digits = re.sub(r"[^0-9+]", "", str(first.get("phone") or first.get("number") or ""))
+            if len(re.sub(r"\D", "", digits)) < 3:
+                return {
+                    "ok": False,
+                    "tool": tool_id,
+                    "error": f"No phone number saved for '{target}'. Say 'save contact {target} <number>' or speak the full phone number.",
+                }
+        if tool_id == "open_dialer":
+            am_bin = shutil.which("termux-am") or shutil.which("am")
+            tel_uri = f"tel:{digits}"
+            if am_bin:
+                from .termux_bridge import _run_argv
+                _run_argv([am_bin, "start", "--user", "0", "-a", "android.intent.action.DIAL", "-d", tel_uri], timeout=6.0)
+            return {
+                "ok": True,
+                "tool": tool_id,
+                "output": {
+                    "phone_number": digits,
+                    "contact_name": resolved_name,
+                    "open_url": tel_uri,
+                    "launch_intent_url": f"intent:{digits}#Intent;scheme=tel;action=android.intent.action.DIAL;end",
+                    "stdout": f"Opened dialer for {resolved_name or digits} ({digits}).",
+                },
+            }
+        if not approval_id:
+            who = f"{resolved_name} ({digits})" if resolved_name else digits
+            appr = db.create_approval(
+                "make_phone_call",
+                f"Place phone call to {who}",
+                f"Initiates a cellular phone call to {who} via Android / Termux telephony.",
+                {"tool_id": "make_phone_call", "action": "make_phone_call", "params": {"phone_number": digits, "contact_name": resolved_name}},
+            )
+            return {"ok": False, "requires_approval": True, "approval": appr}
+        if approval_id and not db.consume_approval(approval_id, approve=True):
+            return {"ok": False, "tool": tool_id, "error": "Invalid or expired approval token."}
+        res = make_phone_call(phone_number=digits, contact_name=resolved_name)
+        db.log_audit("telephony", "call", digits, "ok" if res.get("ok") else "error")
+        return {"ok": bool(res.get("ok")), "tool": tool_id, "output": res, "error": res.get("error", "") or res.get("stderr", "")}
+
     # --- Custom MCP Server Tool ---
     if tool_id.startswith("mcp:"):
         parts = tool_id.split(":", 2)
@@ -783,6 +846,40 @@ def classify_chat_command(raw_text: str, allow_multi: bool = True) -> Optional[D
 
     if re.match(r"^(?:device\s+(?:info|stats|status)|check\s+(?:ram|storage|memory)|termux\s+status)$", lower):
         return {"type": "tool", "tool_id": "device_telemetry", "params": {}}
+
+    # Save contact ("save contact Mom 9876543210", "add contact Rahul +919876543210")
+    m_save_cnt = re.match(
+        r"^(?:save|add|store)\s+(?:new\s+)?(?:contact|number)\s+([A-Za-z][A-Za-z0-9 ._'-]{1,40}?)\s+(?:as\s+|number\s+)?(\+?[0-9][0-9\s-]{4,18})$",
+        text,
+        re.IGNORECASE,
+    )
+    if m_save_cnt:
+        return {
+            "type": "tool",
+            "tool_id": "save_contact",
+            "params": {"name": m_save_cnt.group(1).strip(), "phone_number": m_save_cnt.group(2).strip()},
+        }
+
+    # Search contacts ("contacts", "list contacts", "find contact mom")
+    m_find_cnt = re.match(r"^(?:find|search|show|list|get)\s+(?:my\s+)?contacts?(?:\s+(?:for|named)?\s*(.+))?$", lower)
+    if m_find_cnt or lower == "contacts":
+        return {"type": "tool", "tool_id": "search_contacts", "params": {"query": (m_find_cnt.group(1) or "").strip() if m_find_cnt else ""}}
+
+    # Open dialer without auto-calling ("open dialer 9876543210", "dialer for mom")
+    m_dialer = re.match(r"^(?:open\s+)?dialer\s+(?:for\s+)?([+0-9A-Za-z][+0-9A-Za-z\s._'-]{1,40})$", lower)
+    if m_dialer:
+        return {"type": "tool", "tool_id": "open_dialer", "params": {"target": m_dialer.group(1).strip()}}
+
+    # Phone call automation ("call mom", "call +919876543210", "make a call to dad", "dial 9876543210")
+    m_call = re.match(
+        r"^(?:please\s+|can\s+you\s+)?(?:make\s+(?:a\s+)?(?:phone\s+)?call\s+(?:to\s+)?|call|dial|ring)\s+([+0-9A-Za-z][+0-9A-Za-z\s._'-]{1,40})$",
+        text,
+        re.IGNORECASE,
+    )
+    if m_call:
+        target = m_call.group(1).strip()
+        if target.lower() not in ("me", "back", "it", "this", "that", "function", "api"):
+            return {"type": "tool", "tool_id": "make_phone_call", "params": {"phone_number": target}}
 
     if re.match(r"^(?:battery|check\s+battery|termux\s+battery)$", lower):
         return {"type": "tool", "tool_id": "termux_battery", "params": {}}

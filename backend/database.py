@@ -206,6 +206,16 @@ CREATE TABLE IF NOT EXISTS custom_agents (
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS contacts (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    aliases TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE(name)
+);
+CREATE INDEX IF NOT EXISTS idx_contacts_name ON contacts(name);
 """
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
@@ -390,9 +400,9 @@ class KyrosDatabase:
                         """,
                         (p["id"], mid, label, supports_search, ts),
                     )
-            # Upgrade legacy default active_model if still on old 2.5-flash seed
+            # Upgrade legacy or non-chat (-tts / -image) active_model back to chat default
             conn.execute(
-                "UPDATE settings SET value = ?, updated_at = ? WHERE key = 'active_model' AND value = ?",
+                "UPDATE settings SET value = ?, updated_at = ? WHERE key = 'active_model' AND (value = ? OR value LIKE '%-tts\"' OR value LIKE '%-image\"')",
                 (json.dumps("gemini-4-hydrogen"), ts, json.dumps("gemini-2.5-flash")),
             )
 
@@ -429,6 +439,9 @@ class KyrosDatabase:
                     (str(clean["openai_base_url"]).strip().rstrip("/"),),
                 )
         return self.get_all_settings()
+
+    def set_setting(self, key: str, value: Any) -> Dict[str, Any]:
+        return self.update_settings({key: value})
 
     # ------------------------------------------------------------------ projects
     def list_projects(self) -> List[Dict[str, Any]]:
@@ -970,6 +983,19 @@ class KyrosDatabase:
             "expires_at": exp_dt.isoformat(timespec="seconds"),
         }
 
+    def get_latest_pending_approval(self) -> Optional[Dict[str, Any]]:
+        now = now_iso()
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM pending_approvals WHERE status = 'pending' AND expires_at >= ? ORDER BY created_at DESC LIMIT 1",
+                (now,),
+            ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["payload"] = json.loads(d.pop("payload_json") or "{}")
+        return d
+
     def consume_approval(self, approval_id: str, approve: bool) -> Optional[Dict[str, Any]]:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM pending_approvals WHERE id = ?", (approval_id,)).fetchone()
@@ -1295,6 +1321,52 @@ class KyrosDatabase:
     def delete_custom_agent(self, agent_id: str) -> bool:
         with self.connect() as conn:
             cur = conn.execute("DELETE FROM custom_agents WHERE id = ?", (agent_id,))
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------ contacts (local automation calling)
+    def upsert_contact(self, name: str, phone: str, aliases: str = "") -> Dict[str, Any]:
+        clean_name = " ".join(str(name or "").split()).strip()[:80]
+        clean_phone = "".join(ch for ch in str(phone or "") if ch.isdigit() or ch == "+").strip()[:32]
+        if not clean_name or not clean_phone:
+            raise ValueError("Contact name and phone number are required.")
+        cid = make_id("cnt")
+        ts = now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO contacts(id, name, phone, aliases, created_at)
+                VALUES(?, ?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    phone = excluded.phone,
+                    aliases = CASE WHEN excluded.aliases != '' THEN excluded.aliases ELSE contacts.aliases END
+                """,
+                (cid, clean_name, clean_phone, str(aliases or "").strip()[:160], ts),
+            )
+            row = conn.execute("SELECT * FROM contacts WHERE name = ?", (clean_name,)).fetchone()
+        return dict(row)
+
+    def find_contacts(self, query: str = "") -> List[Dict[str, Any]]:
+        q = " ".join(str(query or "").split()).strip().lower()
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM contacts ORDER BY name ASC").fetchall()
+        all_rows = [dict(r) for r in rows]
+        if not q:
+            return all_rows[:30]
+        exact = [
+            c for c in all_rows
+            if c["name"].lower() == q or q in [a.strip().lower() for a in c.get("aliases", "").split(",") if a.strip()]
+        ]
+        if exact:
+            return exact[:10]
+        partial = [
+            c for c in all_rows
+            if q in c["name"].lower() or q in c.get("aliases", "").lower() or q in c["phone"].lower()
+        ]
+        return partial[:15]
+
+    def delete_contact(self, contact_id: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM contacts WHERE id = ?", (contact_id,))
             return cur.rowcount > 0
 
     def export_backup_json(self) -> str:

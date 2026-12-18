@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import socket
 import urllib.error
 import urllib.parse
@@ -12,6 +13,19 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from .config import SecretStore, redact_secrets, validate_endpoint_url
 from .database import KyrosDatabase
 from .web_search import run_web_search
+
+
+NON_CHAT_MODEL_RE = re.compile(
+    r"(?:-tts(?:$|-)|-image(?:$|-)|nano-banana|embed|embedding|imagen|veo|aqa|bisheng|whisper|moderation)",
+    re.IGNORECASE,
+)
+
+
+def is_chat_capable_model(model_id: str) -> bool:
+    clean = str(model_id or "").strip()
+    if not clean:
+        return False
+    return not bool(NON_CHAT_MODEL_RE.search(clean))
 
 
 def _is_loopback_url(raw_url: str) -> bool:
@@ -57,6 +71,8 @@ def list_all_models_with_status(db: KyrosDatabase, secrets: SecretStore) -> List
 
     for m in rows:
         pid = m["provider_id"]
+        if not is_chat_capable_model(m["model_id"]):
+            continue
         prov = providers.get(pid)
         if not prov or not prov.get("enabled", True):
             continue
@@ -176,7 +192,7 @@ def fetch_provider_models(
                     continue
                 raw_name = str(item.get("name") or "").strip()
                 mid = raw_name.replace("models/", "", 1) if raw_name.startswith("models/") else raw_name
-                if not mid:
+                if not mid or not is_chat_capable_model(mid):
                     continue
                 disp = str(item.get("displayName") or mid).strip()
                 models.append({
@@ -195,7 +211,7 @@ def fetch_provider_models(
             models = []
             for item in data.get("data") or []:
                 mid = str(item.get("id") or "").strip()
-                if not mid:
+                if not mid or not is_chat_capable_model(mid):
                     continue
                 disp = str(item.get("display_name") or mid).strip()
                 models.append({"id": mid, "label": disp, "supports_tools": True, "supports_search": False})
@@ -278,7 +294,7 @@ def stream_gemini_chat(
     system_instruction: str = "",
     research: bool = False,
     base_url: str = "https://generativelanguage.googleapis.com/v1beta",
-    timeout: float = 45.0,
+    timeout: float = 15.0,
 ) -> Iterator[Dict[str, Any]]:
     """Stream Gemini `:streamGenerateContent?alt=sse` with optional Google Search grounding."""
     if not api_key and not _is_loopback_url(base_url):

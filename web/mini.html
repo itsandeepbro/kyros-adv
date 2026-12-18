@@ -18,12 +18,16 @@
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     html, body {
       margin: 0; padding: 0; width: 100%; height: 100%;
-      background: radial-gradient(circle at 50% 80%, rgba(32, 200, 245, 0.14), #07111F 68%);
+      background: transparent;
       color: var(--text);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       overflow: hidden;
       user-select: none;
     }
+    body.backdrop-glass {
+      background: radial-gradient(circle at 50% 80%, rgba(32, 200, 245, 0.14), rgba(7, 17, 31, 0.88) 70%);
+    }
+    body.compact { background: transparent; }
 
     /* Blue Neon Screen Border when Wake Word triggers */
     .edge-glow {
@@ -141,11 +145,12 @@
       </div>
 
       <form id="hudForm" style="display:flex;gap:8px;align-items:center">
-        <input id="hudInput" type="text" placeholder="Ask Kyros (LFM2.5-230M / Needle 3)..." autocomplete="off"
+        <input id="hudInput" type="text" placeholder="Ask Kyros (Whisper + Needle 3 + LFM2.5)..." autocomplete="off"
           style="flex:1;min-width:0;padding:8px 12px;border-radius:999px;border:1px solid rgba(32,200,245,0.3);background:rgba(7,17,31,0.75);color:#F3F7FC;font-size:13px;outline:none" />
+        <button id="hudMic" class="btn-mini" type="button" title="Offline Whisper Voice Input" style="padding:8px 11px">🎙</button>
         <button id="hudSend" class="btn-mini on" type="submit" style="padding:8px 14px">Send</button>
       </form>
-      <div id="hudHint" class="hint">Hold pill to open Chat • Stop Touch shrinks HUD</div>
+      <div id="hudHint" class="hint">Whisper.cpp STT • Piper J.A.R.V.I.S. • Stop Touch shrinks HUD</div>
     </div>
 
     <button id="hudPill" class="pill" type="button" aria-label="Hold to open Chat">
@@ -173,25 +178,142 @@
       const hudWrap = document.getElementById("hudWrap");
       const hudForm = document.getElementById("hudForm");
       const hudInput = document.getElementById("hudInput");
+      const hudMic = document.getElementById("hudMic");
       const hudSend = document.getElementById("hudSend");
       const hudHint = document.getElementById("hudHint");
       const viewHtml = document.getElementById("viewHtml");
       const view3d = document.getElementById("view3d");
       const c3d = document.getElementById("hud3dCanvas");
 
-      let expanded = false;
+      const qp = new URLSearchParams(location.search);
+      const isWakeOpen = qp.get("wake") === "1";
+      let isBig = qp.get("big") === "1";
+      let expanded = isWakeOpen || isBig || Boolean(window.KyrosNative);
       let is3d = false;
-      let isBig = new URLSearchParams(location.search).get("big") === "1";
       let stopTouch = false;
       let dragging = false;
       let moved = false;
       let startY = 0;
       let startBottom = 14;
       let holdTimer = 0;
+      let lastModeSynced = "";
+      let activeHudAudio = null;
+
+      function syncNativePopupMode() {
+        const showCard = (expanded || isBig) && !stopTouch;
+        document.body.classList.toggle("compact", !showCard);
+        document.body.classList.toggle("backdrop-glass", showCard && !window.KyrosNative);
+        const mode = isBig ? "big" : (showCard ? "card" : "small");
+        if (mode !== lastModeSynced) {
+          lastModeSynced = mode;
+          if (window.KyrosNative?.setPopupMode) KyrosNative.setPopupMode(mode);
+        }
+      }
 
       if (isBig) {
         hudWrap.classList.add("big");
         btnBigWin.classList.add("on");
+      }
+      if (expanded) {
+        card.classList.add("open");
+      }
+      syncNativePopupMode();
+
+      function playSfx(kind) {
+        try {
+          const a = new Audio(`/api/sfx?kind=${encodeURIComponent(kind)}`);
+          a.volume = 0.65;
+          a.play().catch(() => {});
+        } catch (_) {}
+      }
+
+      function playBase64Audio(b64, mimeType) {
+        return new Promise((resolve) => {
+          try {
+            if (activeHudAudio) { activeHudAudio.pause(); activeHudAudio.src = ""; }
+            const a = new Audio(`data:${mimeType || "audio/wav"};base64,${b64}`);
+            activeHudAudio = a;
+            a.onended = () => resolve(true);
+            a.onerror = () => resolve(false);
+            a.play().catch(() => resolve(false));
+          } catch (_) { resolve(false); }
+        });
+      }
+
+      function encodeWav16k(chunks, inputRate) {
+        let len = 0;
+        for (const c of chunks) len += c.length;
+        const merged = new Float32Array(len);
+        let off = 0;
+        for (const c of chunks) { merged.set(c, off); off += c.length; }
+        const ratio = inputRate > 16000 ? inputRate / 16000 : 1;
+        const outLen = Math.max(1, Math.floor(merged.length / ratio));
+        const pcmBytes = outLen * 2;
+        const buf = new ArrayBuffer(44 + pcmBytes);
+        const v = new DataView(buf);
+        const ws = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+        ws(0, "RIFF"); v.setUint32(4, 36 + pcmBytes, true); ws(8, "WAVE");
+        ws(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+        v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+        ws(36, "data"); v.setUint32(40, pcmBytes, true);
+        let pos = 44;
+        for (let i = 0; i < outLen; i++) {
+          const s = Math.max(-1, Math.min(1, merged[Math.min(merged.length - 1, Math.floor(i * ratio))]));
+          v.setInt16(pos, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+          pos += 2;
+        }
+        return new Uint8Array(buf);
+      }
+
+      async function recordHudWhisperWav(maxMs = 6000) {
+        if (!navigator.mediaDevices?.getUserMedia) return null;
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+        });
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) {
+          stream.getTracks().forEach((t) => t.stop());
+          return null;
+        }
+        const ctx = new AudioCtx();
+        const src = ctx.createMediaStreamSource(stream);
+        const proc = ctx.createScriptProcessor(4096, 1, 1);
+        const chunks = [];
+        let speech = false;
+        let silMs = 0;
+        let done = false;
+        return await new Promise((resolve) => {
+          const finish = async () => {
+            if (done) return;
+            done = true;
+            clearTimeout(tm);
+            try { proc.disconnect(); src.disconnect(); } catch (_) {}
+            stream.getTracks().forEach((t) => t.stop());
+            const rate = ctx.sampleRate || 48000;
+            try { await ctx.close(); } catch (_) {}
+            const bytes = encodeWav16k(chunks, rate);
+            let bin = "";
+            for (let i = 0; i < bytes.length; i += 8192) {
+              bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+            }
+            resolve(btoa(bin));
+          };
+          const tm = setTimeout(finish, maxMs);
+          proc.onaudioprocess = (ev) => {
+            const ch = ev.inputBuffer.getChannelData(0);
+            const copy = new Float32Array(ch.length);
+            copy.set(ch);
+            chunks.push(copy);
+            let sq = 0;
+            for (let i = 0; i < copy.length; i++) sq += copy[i] * copy[i];
+            const rms = Math.sqrt(sq / copy.length);
+            const dt = (copy.length / (ctx.sampleRate || 48000)) * 1000;
+            if (rms > 0.018) { speech = true; silMs = 0; }
+            else if (speech) { silMs += dt; if (silMs >= 1000) finish(); }
+          };
+          src.connect(proc);
+          proc.connect(ctx.destination);
+        });
       }
 
       // Lightweight 3D Canvas particle orb for 3D Mode
@@ -224,16 +346,21 @@
         const mode = String(data.mode || "IDLE").toUpperCase();
         const isActive = ["WAKE", "LISTENING", "THINKING", "SPEAKING", "EXECUTING"].includes(mode);
         const isPaused = mode === "PAUSED";
-        expanded = Boolean(data.expanded) || isBig;
+        if (typeof data.expanded === "boolean" && !isWakeOpen && !window.KyrosNative) {
+          expanded = data.expanded || isBig;
+        } else if (isWakeOpen && typeof data.expanded === "boolean" && !data.expanded && !isBig) {
+          // Allow explicit collapse inside HUD
+        }
 
         pillState.textContent = mode;
         cardState.textContent = mode;
         pill.classList.toggle("active", isActive);
         pill.classList.toggle("paused", isPaused);
-        edgeGlow.classList.toggle("active", ["WAKE", "LISTENING"].includes(mode));
-        card.classList.toggle("open", expanded && !stopTouch);
+        edgeGlow.classList.toggle("active", ["WAKE", "LISTENING", "SPEAKING"].includes(mode));
+        card.classList.toggle("open", (expanded || isBig) && !stopTouch);
         btnPause.textContent = isPaused ? "Resume" : "Pause";
         pillTitle.textContent = stopTouch ? "Stop touching screen • Listening" : "Chat on";
+        syncNativePopupMode();
 
         if (data.you) youText.textContent = data.you;
         if (data.kyros) kyrosText.textContent = data.kyros;
@@ -260,9 +387,11 @@
 
       btnBigWin.addEventListener("click", () => {
         isBig = !isBig;
+        if (isBig) { expanded = true; stopTouch = false; }
         hudWrap.classList.toggle("big", isBig);
         btnBigWin.classList.toggle("on", isBig);
-        if (window.KyrosNative?.setPopupMode) KyrosNative.setPopupMode(isBig ? "big" : "card");
+        btnHandsFree.classList.toggle("on", stopTouch);
+        syncNativePopupMode();
       });
 
       btnViewMode.addEventListener("click", () => {
@@ -275,10 +404,13 @@
 
       btnHandsFree.addEventListener("click", () => {
         stopTouch = !stopTouch;
+        if (stopTouch) isBig = false;
+        hudWrap.classList.toggle("big", isBig);
+        btnBigWin.classList.toggle("on", isBig);
         btnHandsFree.classList.toggle("on", stopTouch);
-        card.classList.toggle("open", !stopTouch);
+        card.classList.toggle("open", expanded && !stopTouch);
         pillTitle.textContent = stopTouch ? "Stop touching screen • Listening" : "Chat on";
-        if (window.KyrosNative?.setPopupMode) KyrosNative.setPopupMode(stopTouch ? "small" : "card");
+        syncNativePopupMode();
       });
 
       // Hold-to-Open Chat Area + Drag Pill
@@ -290,7 +422,9 @@
         clearTimeout(holdTimer);
         holdTimer = setTimeout(() => {
           stopTouch = false;
-          if (window.KyrosNative?.setPopupMode) KyrosNative.setPopupMode("card");
+          expanded = true;
+          btnHandsFree.classList.remove("on");
+          syncNativePopupMode();
           postToggle("expand");
         }, 380);
       });
@@ -308,19 +442,59 @@
         clearTimeout(holdTimer);
         if (dragging && !moved) {
           stopTouch = false;
-          postToggle("expand_toggle");
+          expanded = !expanded;
+          btnHandsFree.classList.remove("on");
+          syncNativePopupMode();
+          postToggle(expanded ? "expand" : "collapse");
         }
         dragging = false;
       });
 
       btnCollapse.addEventListener("click", () => {
         isBig = false;
+        expanded = false;
         hudWrap.classList.remove("big");
         btnBigWin.classList.remove("on");
-        if (window.KyrosNative?.setPopupMode) KyrosNative.setPopupMode("card");
+        syncNativePopupMode();
         postToggle("collapse");
+        if (window.KyrosNative?.closePopup) KyrosNative.closePopup();
       });
       btnPause.addEventListener("click", () => postToggle("pause_toggle"));
+
+      if (hudMic) {
+        hudMic.addEventListener("click", async () => {
+          hudMic.disabled = true;
+          hudMic.classList.add("on");
+          playSfx("wake");
+          pillState.textContent = "LISTENING";
+          cardState.textContent = "LISTENING";
+          hudHint.textContent = "Listening offline via Whisper.cpp…";
+          try {
+            const b64 = await recordHudWhisperWav(6500);
+            const sttBody = b64 ? { audio_base64: b64, mime_type: "audio/wav" } : { timeout: 10 };
+            const r = await fetch("/api/stt", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(sttBody),
+            });
+            const d = await r.json();
+            if (d.ok && d.text) {
+              playSfx("thinking");
+              hudInput.value = d.text;
+              hudForm.dispatchEvent(new Event("submit"));
+            } else {
+              playSfx("error");
+              hudHint.textContent = d.error || "No speech detected.";
+            }
+          } catch (_) {
+            playSfx("error");
+            hudHint.textContent = "Mic capture failed.";
+          } finally {
+            hudMic.disabled = false;
+            hudMic.classList.remove("on");
+          }
+        });
+      }
 
       window.runQuick = function (txt) {
         hudInput.value = txt;
